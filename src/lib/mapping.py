@@ -875,6 +875,16 @@ def map_area(
                             reg.reason = f"{reg.reason}; wide search match not confirmed by the whole overlap ({check.reason})"
                     elif not reg.ok:
                         reg.reason = f"{reg.reason}; {wide.reason}"
+                if not reg.ok and first_on_axis and cfg.ambiguity != "stage_prior":
+                    # before this axis has been measured its direction is only assumed (cfg.sign): a stage or camera
+                    # that runs the other way puts the neighbour on the opposite side.  Try that side once.
+                    h_step = abs(pred[0]) >= abs(pred[1])
+                    flipped = (-pred[0], pred[1]) if h_step else (pred[0], -pred[1])
+                    alt = register_pair(prep[nb], prep[tile], flipped, radius, min_peak=cfg.min_peak + 0.1)
+                    if alt.ok:
+                        alt.reason = f"the stage {'x' if h_step else 'y'} axis runs the other way than assumed"
+                        status(f"{cfg.label}: {alt.reason}; learned from this step")
+                        reg = alt
                 if reg.ok or not cfg.stage_fallback:
                     pm = PairMeasurement(nb, tile, kind, pred, reg.shift, reg.peak, reg.second, reg.ok, reg.reason)
                 else:

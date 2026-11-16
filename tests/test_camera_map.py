@@ -18,9 +18,15 @@ from PySide6.QtWidgets import QApplication
 import lib.run_folder as run_folder
 from camera.camera_module import DummyCamera
 from core.engine import StepperEngine
+from lib.img import crop_center
 from lib.mapping import CAMERA_LIT_FRACTION, DEFAULT_CAM_UM_PER_PX
 from lib.placement import PROJ_UM_PER_PX, SAMPLE_DIR, SAMPLE_SET
 from operations.autofocus import AutofocusOperation
+from operations.layer_markers import (
+    ExposeMarkersOperation,
+    FindMarkersOperation,
+    placement_marker_offsets_um,
+)
 from operations.camera_map import (
     CameraMapSession,
     FinishedPieceOperation,
@@ -53,24 +59,78 @@ def make_world(w_um=5200.0, h_um=4200.0, res=DEFAULT_CAM_UM_PER_PX, seed=3):
 
 
 class ChipCamera(DummyCamera):
+    """Renders the chip at the stage position.  ``pose_*``: where the chip sits on the stage (changes when it is
+    taken off to develop and put back); ``landing_err``: where the stage really is vs where it was told to go.
+    UV exposures go into ``latent`` (invisible in red) until ``develop``."""
+
     def __init__(self, stage, projector, world, res):
         super().__init__(CAM_W, CAM_H)
-        self.stage, self.projector, self.world, self.res = stage, projector, world, res
+        self.stage, self.projector, self.world, self.res = stage, projector, world.copy(), res
+        self.latent = np.zeros(world.shape, np.float32)
+        self.pose_offset, self.pose_deg, self.landing_err = (0.0, 0.0), 0.0, (0.0, 0.0)
         self.rng = np.random.default_rng(0)
         yy, xx = np.mgrid[0:CAM_H, 0:CAM_W]
         r = np.maximum(np.abs(xx - CAM_W / 2) / (CAM_W / 2), np.abs(yy - CAM_H / 2) / (CAM_H / 2))
         self.light = np.clip((1.0 / CAMERA_LIT_FRACTION - r * 1.0 / CAMERA_LIT_FRACTION) * 8.0, 0.15, 1.0).astype(np.float32)
 
-    def _generate_frame(self):
-        x, y, _ = self.stage.get_position()
-        a = DEFAULT_CAM_UM_PER_PX / self.res
-        th = math.radians(ROT_DEG)
-        lin = np.array([[a * math.cos(th), -a * math.sin(th)], [a * math.sin(th), a * math.cos(th)]])
+    # camera px -> world px: world = centre + lin @ (cam - cam_centre)
+    def _view(self, stage_xy=None):
+        x, y = stage_xy if stage_xy is not None else self.stage.get_position()[:2]
+        px, py = x + self.landing_err[0] - self.pose_offset[0], y + self.landing_err[1] - self.pose_offset[1]
+        th = math.radians(self.pose_deg)
+        rot = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
+        c_um = rot @ np.array([px, -py])  # stage y up = picture y down
         H, W = self.world.shape
-        centre = np.array([W / 2.0 + x / self.res, H / 2.0 - y / self.res])  # stage y up = picture y down
+        centre = np.array([W / 2.0, H / 2.0]) + c_um / self.res
+        a = DEFAULT_CAM_UM_PER_PX / self.res
+        tc = math.radians(ROT_DEG + self.pose_deg)
+        lin = a * np.array([[math.cos(tc), -math.sin(tc)], [math.sin(tc), math.cos(tc)]])
+        return lin, centre
+
+    def stage_for_world_px(self, wpx):
+        """Stage position (commanded) at which the camera centre is over world px ``wpx`` (current pose)."""
+        H, W = self.world.shape
+        th = math.radians(self.pose_deg)
+        rot = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
+        p = rot.T @ ((np.array(wpx) - np.array([W / 2.0, H / 2.0])) * self.res)
+        return (p[0] + self.pose_offset[0] - self.landing_err[0], -p[1] + self.pose_offset[1] - self.landing_err[1])
+
+    def _render(self, img):
+        lin, centre = self._view()
         b = centre - lin @ np.array([CAM_W / 2.0, CAM_H / 2.0])
-        g = cv2.warpAffine(self.world, np.hstack([lin, b[:, None]]), (CAM_W, CAM_H),
-                           flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+        return cv2.warpAffine(img, np.hstack([lin, b[:, None]]), (CAM_W, CAM_H),
+                              flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+
+    def proj_to_world(self, q):
+        lin, centre = self._view()
+        hm = np.array(self.h_proj_to_cam, float)
+        cam = hm[:2, :2] @ np.array(q, float) + hm[:2, 2]
+        return centre + lin @ (cam - np.array([CAM_W / 2.0, CAM_H / 2.0]))
+
+    def paint(self, proj_img):
+        """A UV exposure: the projected image lands on the resist (latent until developed)."""
+        g = proj_img if proj_img.ndim == 2 else proj_img[..., 0]  # BGR: the UV mode uses the blue channel
+        lin, centre = self._view()
+        hm = np.array(self.h_proj_to_cam, float)
+        A = lin @ hm[:2, :2]
+        b = centre + lin @ (hm[:2, 2] - np.array([CAM_W / 2.0, CAM_H / 2.0]))
+        H, W = self.world.shape
+        self.latent += cv2.warpAffine(g.astype(np.float32) / 255.0, np.hstack([A, b[:, None]]), (W, H), flags=cv2.INTER_LINEAR)
+
+    def develop(self, polarity=1.0, bias_px=0, strength=70.0):
+        m = (self.latent > 0.5).astype(np.uint8)
+        if bias_px:
+            k = np.ones((2 * abs(bias_px) + 1,) * 2, np.uint8)
+            m = cv2.dilate(m, k) if bias_px > 0 else cv2.erode(m, k)
+        m = cv2.GaussianBlur(m.astype(np.float32), (0, 0), 1.2)
+        self.world = np.clip(self.world.astype(np.float32) + polarity * strength * m, 0, 255).astype(np.uint8)
+        self.latent[:] = 0
+
+    def latent_view(self):
+        return self._render(self.latent)
+
+    def _generate_frame(self):
+        g = self._render(self.world).astype(np.float32)
         p = self.projector
         level = 0.0 if not p.is_on else (1.0 if p.color_mode == ColorMode.RED else 0.6)
         g = g * self.light * level + self.rng.normal(0, 1.5, g.shape) + 4.0
@@ -89,17 +149,38 @@ class ChipCamera(DummyCamera):
 
 
 class RecordingProjector(DummyProjector):
-    """Records every UV exposure: the image and the stage position while the UV light was on."""
+    """Records every UV exposure (the image and the stage position) and paints it onto the simulated chip."""
 
     def __init__(self, stage):
         super().__init__(size=(1920, 1080))
         self.stage = stage
         self.uv_on = []
+        self.camera = None
+        self.centres_world = []  # where each exposure's frame centre landed on the chip (world px)
 
     def set_on(self, on):
         super().set_on(on)
         if on and self.color_mode == ColorMode.UV:
-            self.uv_on.append((self.stage.get_position(), self.image_source, None if self.generated_image is None else self.generated_image.copy()))
+            img = None if self.generated_image is None else self.generated_image.copy()
+            self.uv_on.append((self.stage.get_position(), self.image_source, img))
+            if self.camera is not None and img is not None:
+                self.camera.paint(img)
+                self.centres_world.append(self.camera.proj_to_world((960.0, 540.0)))
+
+
+class FakeLatentVision:
+    """Stands in for the latent vision model: sees the undeveloped exposure where it really is."""
+
+    def __init__(self, camera):
+        self.camera = camera
+
+    def available(self):
+        return True
+
+    def mask(self, photo_rgb):
+        v = crop_center(self.camera.latent_view(), CAMERA_LIT_FRACTION)
+        assert v.shape[:2] == photo_rgb.shape[:2]
+        return np.clip(v * 255, 0, 255).astype(np.uint8)
 
 
 class FakeLeveling:
@@ -115,17 +196,20 @@ class FakeLeveling:
         return {"x": float(c[0]), "y": float(c[1]), "z": float(c[2])}
 
 
-def proj_to_cam_homography(proj_size=(1920, 1080)):
-    """Projector px -> full camera px: the frame centred on the camera, PROJ_UM_PER_PX of the 3840-px pattern."""
+def proj_to_cam_homography(proj_size=(1920, 1080), offset_px=(0.0, 0.0)):
+    """Projector px -> full camera px: PROJ_UM_PER_PX of the 3840-px pattern, the frame centre ``offset_px``
+    from the camera centre."""
     sx = 3840.0 / proj_size[0] * PROJ_UM_PER_PX[0] / DEFAULT_CAM_UM_PER_PX
     sy = 2160.0 / proj_size[1] * PROJ_UM_PER_PX[1] / DEFAULT_CAM_UM_PER_PX
     th = math.radians(-ROT_DEG)
     r = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]]) @ np.diag([sx, sy])
-    t = np.array([CAM_W / 2.0, CAM_H / 2.0]) - r @ np.array([proj_size[0] / 2.0, proj_size[1] / 2.0])
+    t = np.array([CAM_W / 2.0 + offset_px[0], CAM_H / 2.0 + offset_px[1]]) - r @ np.array([proj_size[0] / 2.0, proj_size[1] / 2.0])
     return [[r[0, 0], r[0, 1], t[0]], [r[1, 0], r[1, 1], t[1]], [0.0, 0.0, 1.0]]
 
 
-class CameraMapTest(unittest.TestCase):
+class SimRigCase(unittest.TestCase):
+    PROJ_OFFSET_PX = (0.0, 0.0)
+
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])
@@ -144,7 +228,9 @@ class CameraMapTest(unittest.TestCase):
         self.projector = RecordingProjector(self.stage)
         self.camera = ChipCamera(self.stage, self.projector, self.world, self.res)
         self.engine = StepperEngine(stage=self.stage, projector=self.projector, camera=self.camera)
-        self.engine.machine_config.optics.proj_to_cam_matrix = proj_to_cam_homography()
+        self.engine.machine_config.optics.proj_to_cam_matrix = proj_to_cam_homography(offset_px=self.PROJ_OFFSET_PX)
+        self.camera.h_proj_to_cam = proj_to_cam_homography(offset_px=self.PROJ_OFFSET_PX)
+        self.projector.camera = self.camera
         self.engine.machine_config.optics.uv_z_offset = 12.5
         self.camera.open()
         self.addCleanup(self.camera.close)
@@ -155,13 +241,15 @@ class CameraMapTest(unittest.TestCase):
         err = self.engine.operations.run(op)
         self.assertIsNone(err, err)
 
-    def map_2x2(self):
-        self.run_op(MapAreaOperation(self.session, 2, 2, settle_s=0.0))
+    def map_2x2(self, include_markers=False):
+        self.run_op(MapAreaOperation(self.session, 2, 2, settle_s=0.0, include_markers=include_markers))
         mr = self.session.map_result
         self.assertIsNotNone(mr)
         self.assertTrue(mr.ok, mr.message)
         return mr
 
+
+class CameraMapTest(SimRigCase):
     def test_quick_map_on_a_leveled_chip_runs_no_autofocus(self):
         self.stage.set_calibration(FakeLeveling())
         with mock.patch.object(AutofocusOperation, "execute", side_effect=AssertionError("autofocus ran")):
@@ -221,6 +309,99 @@ class CameraMapTest(unittest.TestCase):
     def test_finished_piece_needs_a_placement(self):
         err = self.engine.operations.run(FinishedPieceOperation(self.session))
         self.assertIn("first", err)
+
+
+class LayerMarkerTest(SimRigCase):
+    """Markers exposed with the first layer, developed, the chip put back elsewhere, markers found again."""
+
+    PROJ_OFFSET_PX = (40.0, -25.0)  # the projector is not centred on the camera
+
+    def truth(self, i):
+        return self.camera.stage_for_world_px(self.projector.centres_world[i])
+
+    def assertNear(self, a, b, tol, what):
+        d = math.hypot(a[0] - b[0], a[1] - b[1])
+        self.assertLess(d, tol, f"{what}: {a} vs {b} ({d:.2f} um)")
+
+    def test_markers_with_the_tiles_then_found_on_the_next_layer(self):
+        self.stage.set_calibration(FakeLeveling())
+        self.map_2x2(include_markers=True)
+        self.assertGreater(self.session.map_result.captured, 9)  # wider than the tiles alone need
+        self.session.set_patterns([os.path.join(SAMPLE_DIR, f) for f in SAMPLE_SET])
+        pm, _, _ = build_placement(self.session, 2, 2)
+        approve_placement(self.session, pm)
+        offsets = placement_marker_offsets_um(self.session)
+        self.camera.landing_err = (4.0, -3.0)  # from here on the stage stops a little off (backlash)
+        self.run_op(PatternTilesOperation(self.session, exposure_ms=20, marker_offsets_um=offsets, settle_s=0.0))
+        self.assertEqual(len(self.projector.uv_on), 2 + 4)
+        self.assertTrue(all("aligned to the camera map" in line for line in self.session.last_lines if line.startswith("marker ")))
+        self.camera.landing_err = (0.0, 0.0)  # (the truth below is in the map's stage frame)
+        cp = self.engine.project.chip_progress
+        m1, m2, tile1 = self.truth(0), self.truth(1), self.truth(2)
+        self.assertNear(cp.marker1_chip, m1, 1.0, "marker 1 record")
+        self.assertNear(cp.marker2_chip, m2, 1.0, "marker 2 record")
+        # the markers stay clear of the tiles: their spacing is wider than the 2x2 block
+        self.assertGreater(math.hypot(m2[0] - m1[0], m2[1] - m1[1]), 2000.0)
+
+        self.camera.develop(polarity=+1.0, bias_px=2)  # developed resist comes out lighter, a little grown
+        self.camera.pose_offset, self.camera.pose_deg = (110.0, -70.0), 0.5  # put back elsewhere, turned
+        self.run_op(FindMarkersOperation(CameraMapSession(), start_here=False, search_um=800.0, settle_s=0.0))
+        self.assertNear(cp.marker1_corr, self.truth(0), 1.5, "marker 1 found")
+        self.assertNear(cp.marker2_corr, self.truth(1), 1.5, "marker 2 found")
+        self.assertAlmostEqual(abs(cp.get_rotation_deg()), 0.5, delta=0.05)
+        # the engine's layer exposure goes through chip_to_corr: tile 1 of layer 1 maps onto itself
+        self.assertNear(cp.chip_to_corr(tile1), self.truth(2), 2.0, "layer-1 tile 1 on the next layer")
+
+    def test_markers_alone_measure_the_camera_and_check_the_landing(self):
+        self.stage.set_calibration(FakeLeveling())
+        # the machine's projector-camera calibration is a little off for UV (it was measured in red)
+        self.engine.machine_config.optics.proj_to_cam_matrix = proj_to_cam_homography(offset_px=(48.0, -31.0))
+        latent = FakeLatentVision(self.camera)
+        self.run_op(ExposeMarkersOperation(self.session, [(-1200.0, -300.0), (1200.0, 300.0)], 20, 0.0, latent))
+        cp = self.engine.project.chip_progress
+        # recorded where the markers really landed (seen before developing), not where the calibration said
+        self.assertNear(cp.marker1_chip, self.truth(0), 1.0, "marker 1 record")
+        self.assertNear(cp.marker2_chip, self.truth(1), 1.0, "marker 2 record")
+        self.assertTrue(any("latent vision" in line for line in self.session.last_lines), self.session.last_lines)
+
+        self.camera.develop(polarity=-1.0, bias_px=-1)  # darker this time, a little shrunk
+        self.camera.pose_offset = (520.0, 380.0)  # far enough that marker 1 is out of the first photo
+        session2 = CameraMapSession()
+        self.run_op(FindMarkersOperation(session2, start_here=False, search_um=800.0, settle_s=0.0))
+        self.assertTrue(any("search map" in line for line in session2.last_lines), session2.last_lines)
+        self.assertNear(cp.marker1_corr, self.truth(0), 1.5, "marker 1 found")
+        self.assertNear(cp.marker2_corr, self.truth(1), 1.5, "marker 2 found")
+
+    def test_engine_marker_record_uses_picture_up_as_plus_y(self):
+        """The engine's own Expose Marker & Record converts the projector-centre offset with
+        core.coordinate_system: with stage_y_up_in_camera (the default) it lands where the marker really is."""
+        from core import coordinate_system
+        from operations.chip_z_leveling import ExposeMarkerAndRecordOperation
+
+        self.assertTrue(self.engine.machine_config.stage_calibration.stage_y_up_in_camera)
+        self.assertEqual(coordinate_system.CAMERA_V_TO_STAGE_Y, -1.0)
+        self.engine.machine_config.stage_calibration.camera_pixel_size = DEFAULT_CAM_UM_PER_PX
+        with mock.patch.object(AutofocusOperation, "execute", return_value=None):
+            self.run_op(ExposeMarkerAndRecordOperation(idx=1, exposure_time=20))
+        cp = self.engine.project.chip_progress
+        # the engine ignores the camera's small turn (ROT_DEG), so allow ~1 um for the 47 px offset
+        self.assertNear(cp.marker1_chip, self.truth(0), 2.0, "engine marker record")
+        # a crosshair 100 px above the centre is +y
+        self.camera._primary_crosshair = (0.5, 0.5 - 100.0 / CAM_H)
+        dx, dy = self.camera.get_primary_crosshair_offset_um(DEFAULT_CAM_UM_PER_PX)
+        self.assertAlmostEqual(dy, 100.0 * DEFAULT_CAM_UM_PER_PX, places=6)
+
+    def test_a_wrong_marker_spacing_changes_nothing(self):
+        self.stage.set_calibration(FakeLeveling())
+        self.run_op(ExposeMarkersOperation(self.session, [(-1200.0, -300.0), (1200.0, 300.0)], 20, 0.0))
+        cp = self.engine.project.chip_progress
+        cp.marker2_chip = (cp.marker2_chip[0] + 30.0, cp.marker2_chip[1])  # a bad record
+        cp.marker2_corr = cp.marker2_chip
+        before = (cp.marker1_corr, cp.marker2_corr)
+        self.camera.develop()
+        with self.assertRaises(RuntimeError):
+            self.engine.operations.run(FindMarkersOperation(CameraMapSession(), search_um=600.0, settle_s=0.0))
+        self.assertEqual((cp.marker1_corr, cp.marker2_corr), before)
 
 
 class MapTilingTabTest(unittest.TestCase):

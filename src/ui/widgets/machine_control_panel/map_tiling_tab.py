@@ -25,8 +25,14 @@ from PySide6.QtWidgets import (
 
 from core.engine import StepperEngine
 from lib.img import exposure_mask
-from lib.mapping import CAMERA_LIT_FRACTION, CAMERA_SIZE_PX, MapConfig, background_from_map, scan_area_um, scan_summary
-from lib.placement import SAMPLE_DIR, SAMPLE_SET, area_for_tiles, render_placement
+from lib.mapping import CAMERA_LIT_FRACTION, CAMERA_SIZE_PX, MapConfig, background_from_map, scan_summary
+from lib.placement import SAMPLE_DIR, SAMPLE_SET, render_placement
+from operations.layer_markers import (
+    ExposeMarkersOperation,
+    FindMarkersOperation,
+    LatentVision,
+    placement_marker_offsets_um,
+)
 from operations.camera_map import (
     CameraMapSession,
     FinishedPieceOperation,
@@ -34,6 +40,7 @@ from operations.camera_map import (
     PatternTilesOperation,
     approve_placement,
     build_placement,
+    map_area_for,
 )
 from ui.bridge import QtEngineBridge
 
@@ -55,9 +62,12 @@ class MapTilingTabWidget(QScrollArea):
     """Tab 7: camera map -> tile placement -> closed-loop patterning -> finished-piece map.
 
     Quick path: level the chip once (Manual Control -> Chip Z Leveling); every move then follows the chip's
-    focal plane, so neither the map photos nor the tiles autofocus."""
+    focal plane, so neither the map photos nor the tiles autofocus.
 
-    OP_NAMES = ("Camera Map", "Pattern Tiles", "Map Finished Piece")
+    Layers: the first layer exposes the two alignment markers beside the tiles; after developing, Find Markers
+    locates both and updates the chip transform the engine's layer exposure follows."""
+
+    OP_NAMES = ("Camera Map", "Pattern Tiles", "Map Developed Piece", "Expose Layer Markers", "Find Layer Markers")
 
     def __init__(self, engine: StepperEngine, bridge: QtEngineBridge, parent: QWidget = None):
         super().__init__(parent)
@@ -67,6 +77,7 @@ class MapTilingTabWidget(QScrollArea):
         self._nudge = [0.0, 0.0]
         self._placement_ok = False
         self._pending = None  # the placement shown, approved with the button
+        self.latent = LatentVision()
 
         self.setWidgetResizable(True)
         self.setFrameShape(QScrollArea.NoFrame)
@@ -178,20 +189,71 @@ class MapTilingTabWidget(QScrollArea):
         self.lbl_uv = QLabel()
         self.lbl_uv.setWordWrap(True)
         g3.addWidget(self.lbl_uv, 1, 0, 1, 2)
-        self.chk_finished = QCheckBox("Map the finished piece afterwards")
-        self.chk_finished.setChecked(True)
-        g3.addWidget(self.chk_finished, 2, 0, 1, 2)
+        self.chk_markers = QCheckBox("Expose the two layer markers first (first layer)")
+        self.chk_markers.setChecked(True)
+        self.chk_markers.toggled.connect(self._refresh_map_info)
+        g3.addWidget(self.chk_markers, 2, 0, 1, 2)
         self.btn_expose = QPushButton("Expose Tiles")
         self.btn_expose.setStyleSheet("font-weight: bold; padding: 6px;")
         self.btn_expose.clicked.connect(self._on_expose_clicked)
         g3.addWidget(self.btn_expose, 3, 0)
-        self.btn_finished = QPushButton("Map Finished Piece")
+        self.btn_finished = QPushButton("Map Developed Piece")
+        self.btn_finished.setToolTip("Red light does not show an undeveloped pattern: map again after developing.")
         self.btn_finished.clicked.connect(self._on_finished_clicked)
         g3.addWidget(self.btn_finished, 3, 1)
         self.btn_abort = QPushButton("Abort")
         self.btn_abort.clicked.connect(self.engine.abort_operation)
         g3.addWidget(self.btn_abort, 4, 0, 1, 2)
         lay.addWidget(box_ex)
+
+        # ---- 4. layer markers ----
+        box_mk = QGroupBox("4. Layer markers (multi-layer alignment)")
+        g4 = QGridLayout(box_mk)
+        self.lbl_markers = QLabel()
+        self.lbl_markers.setWordWrap(True)
+        g4.addWidget(self.lbl_markers, 0, 0, 1, 2)
+        self.chk_marker_auto = QCheckBox("Place them beside the approved tiles")
+        self.chk_marker_auto.setChecked(True)
+        self.chk_marker_auto.toggled.connect(self._refresh_markers)
+        g4.addWidget(self.chk_marker_auto, 1, 0, 1, 2)
+        g4.addWidget(QLabel("Else, from the centre (x, y):"), 2, 0)
+        off = QHBoxLayout()
+        self.spin_mk_dx, self.spin_mk_dy = QDoubleSpinBox(), QDoubleSpinBox()
+        for sp, v in ((self.spin_mk_dx, 1500.0), (self.spin_mk_dy, 400.0)):
+            sp.setRange(0.0, 20000.0)
+            sp.setDecimals(0)
+            sp.setSingleStep(100.0)
+            sp.setValue(v)
+            sp.setSuffix(" µm")
+            off.addWidget(sp)
+        g4.addLayout(off, 2, 1)
+        note = QLabel("Marker 1 left and up, marker 2 right and down, as the camera shows it.")
+        note.setWordWrap(True)
+        g4.addWidget(note, 3, 0, 1, 2)
+        self.chk_latent = QCheckBox("Check where each marker landed before developing (latent vision)")
+        self.chk_latent.setEnabled(self.latent.available())
+        self.chk_latent.setChecked(self.latent.available())
+        if not self.latent.available():
+            self.chk_latent.setToolTip("Needs PyTorch and the checkpoint in checkpoints/latent_vision")
+        g4.addWidget(self.chk_latent, 4, 0, 1, 2)
+        self.btn_expose_markers = QPushButton("Expose Markers Only (around the current position)")
+        self.btn_expose_markers.clicked.connect(self._on_expose_markers_clicked)
+        g4.addWidget(self.btn_expose_markers, 5, 0, 1, 2)
+        self.chk_start_here = QCheckBox("Next layer: start the search at the current position")
+        g4.addWidget(self.chk_start_here, 6, 0, 1, 2)
+        g4.addWidget(QLabel("Search up to:"), 7, 0)
+        self.spin_search = QDoubleSpinBox()
+        self.spin_search.setRange(100.0, 5000.0)
+        self.spin_search.setDecimals(0)
+        self.spin_search.setSingleStep(100.0)
+        self.spin_search.setValue(800.0)
+        self.spin_search.setSuffix(" µm")
+        g4.addWidget(self.spin_search, 7, 1)
+        self.btn_find_markers = QPushButton("Find Markers (next layer)")
+        self.btn_find_markers.setStyleSheet("font-weight: bold; padding: 6px;")
+        self.btn_find_markers.clicked.connect(self._on_find_markers_clicked)
+        g4.addWidget(self.btn_find_markers, 8, 0, 1, 2)
+        lay.addWidget(box_mk)
 
         # ---- report ----
         self.lbl_status = QLabel("Level the chip, move to the middle of the area, then map.")
@@ -206,7 +268,9 @@ class MapTilingTabWidget(QScrollArea):
         self.setWidget(container)
 
         self.bridge.operation_progress.connect(self._on_progress)
+        self.bridge.chip_progress_changed.connect(self._refresh_markers)
         self._refresh_map_info()
+        self._refresh_markers()
         self.update_lock_state(False)
 
     # ---- state ----
@@ -227,7 +291,7 @@ class MapTilingTabWidget(QScrollArea):
         rows, cols = self.spin_rows.value(), self.spin_cols.value()
         cam = tuple(int(round(v * CAMERA_LIT_FRACTION)) for v in CAMERA_SIZE_PX)  # the photo is the lit middle
         cfg = MapConfig(cam_size=cam, t_settle_s=self.spin_settle.value(), autofocus=not quick)
-        info = scan_summary(scan_area_um(area_for_tiles(rows, cols), cfg), cfg)
+        info = scan_summary(map_area_for(rows, cols, cfg, self._map_markers()), cfg)
         self.lbl_map_info.setText(
             f"{info['cols']} x {info['rows']} photos, about {info['est_s'] / 60.0:.1f} min"
             + ("" if quick else " (incl. autofocus)")
@@ -269,10 +333,62 @@ class MapTilingTabWidget(QScrollArea):
         self.txt_report.setPlainText("\n".join(lines))
         self.btn_approve.setText("Approve Placement" if ok else "Approve Placement (check the warnings!)")
 
+    def _chip_progress(self):
+        return self.engine.project.chip_progress if getattr(self.engine, "project", None) is not None else None
+
+    def _markers_recorded(self) -> bool:
+        cp = self._chip_progress()
+        return cp is not None and (cp.marker1_chip is not None or cp.marker2_chip is not None)
+
+    def _map_markers(self) -> bool:
+        """Map wide enough for the layer markers too (they are aligned to the map like the tiles)."""
+        return hasattr(self, "chk_markers") and self.chk_markers.isChecked() and not self._markers_recorded()
+
+    def _marker_offsets(self):
+        auto = placement_marker_offsets_um(self.session) if self.chk_marker_auto.isChecked() else None
+        if auto is not None:
+            return auto
+        dx, dy = self.spin_mk_dx.value(), self.spin_mk_dy.value()
+        return [(-dx, -dy), (dx, dy)]
+
+    def _refresh_markers(self, *args) -> None:
+        cp = self._chip_progress()
+        if cp is None:
+            self.lbl_markers.setText("No chip project.")
+        elif cp.has_reference_markers():
+            aligned = cp.is_aligned() and (cp.marker1_corr != cp.marker1_chip or cp.marker2_corr != cp.marker2_chip)
+            self.lbl_markers.setText(
+                "Markers recorded. "
+                + (f"Found on this layer (chip turned {cp.get_rotation_deg():+.3f}°)." if aligned
+                   else "Next layer: develop, put the chip back near where it was, then Find Markers.")
+            )
+        else:
+            self.lbl_markers.setText("No markers yet: they are exposed with this layer's tiles (or with the button below).")
+        auto = self.chk_marker_auto.isChecked() and self.session.placement is not None
+        self.spin_mk_dx.setEnabled(not auto)
+        self.spin_mk_dy.setEnabled(not auto)
+
+    def _on_expose_markers_clicked(self) -> None:
+        self.lbl_status.setText("Exposing the layer markers...")
+        self.bridge.start_operation(
+            ExposeMarkersOperation(
+                self.session, self._marker_offsets(), self.spin_exposure.value(), self.spin_settle.value(),
+                self.latent if self.chk_latent.isChecked() else None,
+            )
+        )
+
+    def _on_find_markers_clicked(self) -> None:
+        self.lbl_status.setText("Finding the layer markers...")
+        self.bridge.start_operation(
+            FindMarkersOperation(self.session, self.chk_start_here.isChecked(), self.spin_search.value(), self.spin_settle.value())
+        )
+
     # ---- buttons ----
     def _on_map_clicked(self) -> None:
         self._refresh_map_info()
-        op = MapAreaOperation(self.session, self.spin_rows.value(), self.spin_cols.value(), self.spin_settle.value())
+        op = MapAreaOperation(
+            self.session, self.spin_rows.value(), self.spin_cols.value(), self.spin_settle.value(), self._map_markers()
+        )
         self.lbl_status.setText("Mapping...")
         self.bridge.start_operation(op)
 
@@ -316,6 +432,7 @@ class MapTilingTabWidget(QScrollArea):
         if pm is None or self.session.map_result is None:
             return
         approve_placement(self.session, pm)
+        self._refresh_markers()
         self.lbl_status.setText("Placement approved. Check the exposure time, then Expose Tiles.")
         self.update_lock_state(self.engine.operations.current_operation is not None)
 
@@ -327,16 +444,25 @@ class MapTilingTabWidget(QScrollArea):
                 self,
                 "Expose tiles",
                 f"Expose the {n} tiles now ({self.spin_exposure.value():.0f} ms each)?\n\n"
+                + ("The two layer markers are exposed first.\n\n" if self.chk_markers.isChecked() and not self._markers_recorded() else "")
+                +
                 "Each tile: move to its target, align to the map under red light, then UV with that tile's pattern.",
             )
             != QMessageBox.Yes
         ):
             return
+        markers = self.chk_markers.isChecked() and not self._markers_recorded()
         self.lbl_status.setText("Patterning...")
-        self.bridge.start_operation(PatternTilesOperation(s, self.spin_exposure.value(), self.chk_finished.isChecked()))
+        self.bridge.start_operation(
+            PatternTilesOperation(
+                s, self.spin_exposure.value(), finished_piece=False,
+                marker_offsets_um=self._marker_offsets() if markers else None, settle_s=self.spin_settle.value(),
+                latent=self.latent if self.chk_latent.isChecked() else None,
+            )
+        )
 
     def _on_finished_clicked(self) -> None:
-        self.lbl_status.setText("Mapping the finished piece...")
+        self.lbl_status.setText("Mapping the developed piece...")
         self.bridge.start_operation(FinishedPieceOperation(self.session))
 
     # ---- engine callbacks (called by MachineControlPanelWidget) ----
@@ -362,6 +488,7 @@ class MapTilingTabWidget(QScrollArea):
             self.lbl_map_preview.setPixmap(_pixmap(shown.mosaic))
         if name == "Camera Map" and s.map_result is not None:
             self._refresh_placement()
+        self._refresh_markers()
 
     def update_lock_state(self, is_busy: bool) -> None:
         s = self.session
@@ -375,6 +502,13 @@ class MapTilingTabWidget(QScrollArea):
         ready = not is_busy and mapped and s.placement is not None and has_patterns
         self.btn_expose.setEnabled(ready)
         self.spin_exposure.setEnabled(not is_busy)
-        self.chk_finished.setEnabled(not is_busy)
+        recorded = self._markers_recorded()
+        self.chk_markers.setEnabled(not is_busy and not recorded)
         self.btn_finished.setEnabled(ready)
+        cp = self._chip_progress()
+        self.btn_expose_markers.setEnabled(not is_busy and cp is not None and not recorded)
+        self.btn_find_markers.setEnabled(not is_busy and cp is not None and cp.has_reference_markers())
+        for w in (self.chk_marker_auto, self.chk_start_here, self.spin_search):
+            w.setEnabled(not is_busy)
+        self.chk_latent.setEnabled(not is_busy and self.latent.available())
         self.btn_abort.setEnabled(is_busy)

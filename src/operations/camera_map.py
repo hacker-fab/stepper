@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -132,6 +133,13 @@ class EngineRig:
         """The lit middle of the next camera frame (the dark edge outside the projector light is cut off)."""
         return crop_center(self._next_frame(skip=1), CAMERA_LIT_FRACTION)
 
+    def grab_average(self, n: int) -> np.ndarray:
+        """The mean of the next ``n`` photos (sensor noise down by sqrt(n); faint features show)."""
+        acc = self.grab().astype(np.float32)
+        for _ in range(max(1, int(n)) - 1):
+            acc += self.grab()
+        return np.clip(acc / max(1, int(n)) + 0.5, 0, 255).astype(np.uint8)
+
     def cam_size(self) -> Tuple[int, int]:
         f = self.grab()
         return (f.shape[1], f.shape[0])
@@ -250,11 +258,15 @@ class EngineRig:
     def expose(
         self, pattern: np.ndarray, proj_um_per_px: Tuple[float, float], crop: Tuple[int, int, int, int], name: str = "tile"
     ) -> None:
-        """Expose one tile here: its pattern (footprint only) in UV at red focus + optics.uv_z_offset, timed like
-        ExposureOperation (wait_for_display before the timer starts, projector off at the end)."""
+        """Expose one tile here: its pattern (footprint only) in UV at red focus + optics.uv_z_offset."""
+        self.expose_frame(tile_pattern(pattern, crop), name)
+
+    def expose_frame(self, img: np.ndarray, name: str, exposure_ms: Optional[float] = None) -> None:
+        """Expose a whole projector frame (black = unexposed) here in UV at red focus + optics.uv_z_offset, timed
+        like ExposureOperation (wait_for_display before the timer starts, projector off at the end)."""
         ctx, p = self.ctx, self.ctx.projector
         proj_size = tuple(p.projector_size())
-        img = tile_pattern(pattern, crop)
+        exposure_ms = self.exposure_ms if exposure_ms is None else float(exposure_ms)
         if img.ndim == 2:
             img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
         img = np.ascontiguousarray(img[..., :3])
@@ -265,7 +277,7 @@ class EngineRig:
             cv2.imwrite(os.path.join(self.pattern_dir, f"{name}_exposed_pattern.png"), img)
         _, _, z_red = self._pos()
         uv = float(ctx.machine_config.optics.uv_z_offset) if ctx.machine_config is not None else 0.0
-        status(f"{name}: exposing {self.exposure_ms:.0f} ms at red focus z {z_red:.1f} {uv:+.1f} um (optics UV offset)")
+        status(f"{name}: exposing {exposure_ms:.0f} ms at red focus z {z_red:.1f} {uv:+.1f} um (optics UV offset)")
         if abs(uv) > 1e-6 and ctx.stage.move_absolute({"z": z_red + uv}) is False:
             raise RuntimeError(f"stage refused the UV focus height {z_red + uv:.1f} um")
         try:
@@ -276,7 +288,7 @@ class EngineRig:
             ctx.delay_func(0.5)
             p.set_on(True)
             p.wait_for_display(timeout=2.0)
-            t_end = time.time() + self.exposure_ms / 1000.0
+            t_end = time.time() + exposure_ms / 1000.0
             while time.time() < t_end and not self._aborted():
                 ctx.delay_func(min(0.1, max(0.0, t_end - time.time())))
         finally:
@@ -326,6 +338,75 @@ def camera_um_per_px(context: ExecutionContext) -> float:
     return px if abs(px - 1.0) > 1e-9 and px > 0 else DEFAULT_CAM_UM_PER_PX
 
 
+def engine_sign(context: Optional[ExecutionContext] = None) -> Tuple[int, int]:
+    """Stage +x / +y in picture directions (x right, y down), from machine_config.stage_calibration
+    .stage_y_up_in_camera: (1, -1) when stage +y moves the view up the chip (the default: up-right = +x, +y).
+    Only the starting guess: every map measures the real camera-vs-stage matrix (turn, per-axis scale, sign)."""
+    mc = context.machine_config if context is not None else None
+    y_up = bool(getattr(mc.stage_calibration, "stage_y_up_in_camera", True)) if mc is not None else True
+    return (1, -1) if y_up else (1, 1)
+
+
+def camera_stage_matrix(
+    session: "CameraMapSession", context: ExecutionContext, cam_size: Tuple[int, int]
+) -> Tuple[Tuple[float, float, float, float], str]:
+    """Photo px per stage um (2x2, row major) and where it comes from: this session's map, the last consistent
+    map, else the machine config's camera pixel size with no rotation."""
+    mr = session.map_result
+    if mr is not None and mr.stage_px is not None and tuple(mr.cfg.cam_size) == tuple(cam_size):
+        return tuple(float(v) for v in mr.stage_px), "this session's map"  # type: ignore[return-value]
+    stored = stored_stage_px(cam_size, stage_frame(context))
+    if stored is not None:
+        return stored, "the last consistent camera map"
+    s = camera_um_per_px(context)
+    sg = engine_sign(context)
+    return (sg[0] / s, 0.0, 0.0, sg[1] / s), f"nominal ({s:.3f} um/px, no rotation; map once to measure)"
+
+
+def measure_stage_px_quick(rig: "EngineRig", step_um: float = 200.0) -> Optional[Tuple[float, float, float, float]]:
+    """Camera px per stage um from three photos (here, +x, +y), by phase correlation: no direction or scale is
+    assumed.  None on a chip with too little to see (or if the two steps disagree with each other)."""
+    x0, y0, _ = rig._pos()
+
+    def photo_at(x: float, y: float) -> np.ndarray:
+        rig.move_to(x, y)
+        rig.settle(0.3)
+        g = cv2.cvtColor(rig.grab(), cv2.COLOR_RGB2GRAY).astype(np.float32)
+        return g - cv2.GaussianBlur(g, (0, 0), 25)  # flatten the illumination
+
+    base = photo_at(x0, y0)
+    win = cv2.createHanningWindow((base.shape[1], base.shape[0]), cv2.CV_32F)
+    cols = []
+    for dx, dy in ((step_um, 0.0), (0.0, step_um)):
+        img = photo_at(x0 + dx, y0 + dy)
+        (u, v), resp = cv2.phaseCorrelate(img, base, win)  # the view moves by (u, v) px for this stage step
+        if resp < 0.05:
+            rig.move_to(x0, y0)
+            return None
+        cols.append((u / step_um, v / step_um))
+    rig.move_to(x0, y0)
+    m = (cols[0][0], cols[1][0], cols[0][1], cols[1][1])
+    sx, sy = math.hypot(cols[0][0], cols[0][1]), math.hypot(cols[1][0], cols[1][1])
+    if sx <= 0 or sy <= 0 or not 0.8 < sx / sy < 1.25 or abs(np.linalg.det(np.array(m).reshape(2, 2))) < 1e-9:
+        return None
+    return m
+
+
+def px_to_stage_delta(m: Tuple[float, float, float, float], du: float, dv: float) -> Tuple[float, float]:
+    d = np.linalg.inv(np.array(m, float).reshape(2, 2)) @ np.array([du, dv], float)
+    return (float(d[0]), float(d[1]))
+
+
+def fill_camera_pixel_size(context: ExecutionContext, result: MapResult) -> Optional[str]:
+    """The engine converts camera px to um with stage_calibration.camera_pixel_size (default 1.0, i.e. unset).
+    When it is still unset, use what a consistent map measured (in memory; save it in the Machine Config tab)."""
+    mc = context.machine_config
+    if mc is None or not result.calibration_trusted() or abs(float(mc.stage_calibration.camera_pixel_size) - 1.0) > 1e-9:
+        return None
+    mc.stage_calibration.camera_pixel_size = float(result.um_per_px())
+    return f"camera pixel size was unset: now {result.um_per_px():.4f} um/px from this map (save it in Machine Config)"
+
+
 def stage_frame(context: ExecutionContext) -> str:
     """Which stage coordinates the moves are in: 'corrected' when the stage calibration is on, else 'raw'.
     A camera-vs-stage matrix measured in one does not hold in the other."""
@@ -343,6 +424,23 @@ def stored_stage_px(cam_size: Tuple[int, int], frame: str) -> Optional[Tuple[flo
     ):
         return tuple(float(v) for v in cal["stage_px"])  # type: ignore[return-value]
     return None
+
+
+def map_area_for(rows: int, cols: int, cfg: MapConfig, include_markers: bool = False) -> Tuple[float, float]:
+    """Stage area to map for a rows x cols tile pattern (and its two layer markers beside it)."""
+    pm = area_for_tiles(rows, cols)
+    area = scan_area_um(pm, cfg)
+    if not include_markers:
+        return area
+    from lib.mapping import fov_um
+
+    from .layer_markers import placement_marker_offsets_um
+
+    fov = fov_um(cfg)
+    offs = placement_marker_offsets_um(pm) or []
+    need_x = max([abs(o[0]) for o in offs] or [0.0]) * 2.0 + fov[0]
+    need_y = max([abs(o[1]) for o in offs] or [0.0]) * 2.0 + fov[1]
+    return (max(area[0], need_x), max(area[1], need_y))
 
 
 class _CameraMapOperation(Operation):
@@ -374,9 +472,12 @@ class _CameraMapOperation(Operation):
 class MapAreaOperation(_CameraMapOperation):
     """Map the area a tile_rows x tile_cols pattern needs, around the current stage position."""
 
-    def __init__(self, session: CameraMapSession, tile_rows: int, tile_cols: int, settle_s: float = 0.5):
+    def __init__(
+        self, session: CameraMapSession, tile_rows: int, tile_cols: int, settle_s: float = 0.5, include_markers: bool = False
+    ):
         super().__init__("Camera Map", session)
         self.tile_rows, self.tile_cols = int(tile_rows), int(tile_cols)
+        self.include_markers = bool(include_markers)  # widen the map so the layer markers align to it too
         self.settle_s = float(settle_s)  # after each XY move (chip Z leveling waits 0.5 s; the old UI 2.5 s)
 
     def run(self, context: ExecutionContext, report_progress: Callable[[float, str], None]) -> Optional[str]:
@@ -396,8 +497,9 @@ class MapAreaOperation(_CameraMapOperation):
             stage_px=stored_stage_px(cam, frame),
             t_settle_s=self.settle_s,
             autofocus=not (rig.quick and rig.leveled),
+            sign=engine_sign(context),
         )
-        area = scan_area_um(area_for_tiles(self.tile_rows, self.tile_cols), cfg)
+        area = map_area_for(self.tile_rows, self.tile_cols, cfg, self.include_markers)
         rig.projector_calibration()  # at the centre, in focus: where the projector puts its frame
         recorder = RunRecorder(label="map")
         s.recorder, s.center_um, s.map_result, s.placement, s.finished = recorder, center, None, None, None
@@ -416,18 +518,32 @@ class MapAreaOperation(_CameraMapOperation):
         s.map_result = result
         if result.calibration_trusted():
             save_calibration(stage_px=list(result.stage_px), stage_px_cam_size=list(cam), stage_px_frame=frame)
+            note = fill_camera_pixel_size(context, result)
+            if note:
+                status(note)
+                s.last_lines.append(note)
         report_progress(1.0, f"Map done: {result.message}")
         return None
 
 
 class PatternTilesOperation(_CameraMapOperation):
-    """Expose every tile of the placement (closed-loop alignment to the map, features only), then optionally
-    re-map the finished piece with the expected tile outlines."""
+    """Expose every tile of the placement (closed-loop alignment to the map, features only).
 
-    def __init__(self, session: CameraMapSession, exposure_ms: float, finished_piece: bool = True):
+    ``marker_offsets_um``: first expose and record the two layer markers at these offsets from the area centre
+    (picture directions, um; first layer only).
+    ``finished_piece``: re-map the area afterwards.  Off by default: in red light an exposed but undeveloped
+    pattern does not show, so that map only shows the chip as it was (use Map Developed Piece after developing)."""
+
+    def __init__(
+        self, session: CameraMapSession, exposure_ms: float, finished_piece: bool = False,
+        marker_offsets_um: Optional[List[Tuple[float, float]]] = None, settle_s: float = 0.5, latent=None,
+    ):
         super().__init__("Pattern Tiles", session)
         self.exposure_ms = float(exposure_ms)
         self.finished_piece = finished_piece
+        self.marker_offsets_um = marker_offsets_um
+        self.settle_s = float(settle_s)
+        self.latent = latent
 
     def run(self, context: ExecutionContext, report_progress: Callable[[float, str], None]) -> Optional[str]:
         s = self.session
@@ -436,15 +552,25 @@ class PatternTilesOperation(_CameraMapOperation):
         rig = s.rig_for(context, self, report_progress)
         rig.exposure_ms = self.exposure_ms
         rig.light_red()
+        start, marker_lines = 0.0, []
+        if self.marker_offsets_um:
+            from .layer_markers import expose_markers, positions_from_offsets
+
+            start = 0.15
+            positions = positions_from_offsets(rig, s, context, s.center_um, self.marker_offsets_um)
+            marker_lines = expose_markers(
+                rig, s, context, positions, self.exposure_ms, self.settle_s,
+                sub_progress(report_progress, 0.0, start), self.latent,
+            )
         end = 0.75 if self.finished_piece else 1.0
         res = pattern_tiles(
             rig, s.map_result, s.placement, s.images, s.map_result.cfg, s.center_um,
             closed_loop=True, use_crosses=False,  # red light does not show the undeveloped crosses
-            recorder=s.recorder, progress=sub_progress(report_progress, 0.0, end),
+            recorder=s.recorder, progress=sub_progress(report_progress, start, end),
             should_abort=lambda: self.is_aborted,
         )
         done = len(res["exposed"])
-        s.last_lines = [f"exposed {done} of {len(s.placement.tiles)} tiles"] + [
+        s.last_lines = marker_lines + [f"exposed {done} of {len(s.placement.tiles)} tiles"] + [
             f"  tile {k + 1}: {'aligned' if a.ok else 'NOT aligned'} ({a.message}), driven by {d}"
             for k, (a, d) in enumerate(zip(res["alignments"], res["driven_by"]))
         ]
@@ -459,8 +585,11 @@ class PatternTilesOperation(_CameraMapOperation):
 
 
 class FinishedPieceOperation(_CameraMapOperation):
+    """Map the patterned area again with the expected tile outlines drawn in (after developing: before it, red
+    light does not show the exposed pattern)."""
+
     def __init__(self, session: CameraMapSession):
-        super().__init__("Map Finished Piece", session)
+        super().__init__("Map Developed Piece", session)
 
     def run(self, context: ExecutionContext, report_progress: Callable[[float, str], None]) -> Optional[str]:
         s = self.session
