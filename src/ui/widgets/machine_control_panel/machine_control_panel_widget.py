@@ -10,6 +10,7 @@ from core.engine import StepperEngine
 from ui.bridge import QtEngineBridge
 from .manual_control_tab import ManualControlTabWidget
 from .machine_config_tab import MachineConfigTabWidget
+from .map_tiling_tab import MapTilingTabWidget
 from .ml_data_collection_tab import MLDataCollectionTabWidget
 from .optics_calibration_tab import OpticsCalibrationTabWidget
 from .process_calibration_tab import ProcessCalibrationTabWidget
@@ -58,6 +59,10 @@ class MachineControlPanelWidget(QWidget):
         self.config_tab = MachineConfigTabWidget(self.engine, self.bridge, self)
         self.tabs.addTab(self.config_tab, "Machine Config")
 
+        # Tab 7: Camera map + tiling (map, placement, closed-loop patterning, finished-piece map)
+        self.map_tab = MapTilingTabWidget(self.engine, self.bridge, self)
+        self.tabs.addTab(self.map_tab, "Map + Tiling")
+
 
         # Connect signals
         self.bridge.stage_position_changed.connect(self.manual_tab._on_pos_changed)
@@ -83,6 +88,7 @@ class MachineControlPanelWidget(QWidget):
         self.process_tab.on_operation_finished(op_or_name, err)
         self.ml_tab.on_operation_finished(op_or_name, err)
         self.stage_cal_tab._on_operation_finished(op_or_name, err)
+        self.map_tab.on_operation_finished(op_or_name, err)
         self.config_tab._refresh_calibration_status()
         self._update_lock_state()
 
@@ -91,6 +97,7 @@ class MachineControlPanelWidget(QWidget):
         self.process_tab.on_operation_finished(op_or_name, "Operation aborted")
         self.ml_tab.on_operation_finished(op_or_name, "Operation aborted")
         self.stage_cal_tab._on_operation_finished(op_or_name, "Operation aborted")
+        self.map_tab.on_operation_finished(op_or_name, "Operation aborted")
         self.config_tab._refresh_calibration_status()
         self._update_lock_state()
 
@@ -99,6 +106,7 @@ class MachineControlPanelWidget(QWidget):
         self.process_tab.on_operation_finished(op_or_name, err)
         self.ml_tab.on_operation_finished(op_or_name, err)
         self.stage_cal_tab._on_operation_finished(op_or_name, err)
+        self.map_tab.on_operation_finished(op_or_name, err)
         self.config_tab._refresh_calibration_status()
         self._update_lock_state()
 
@@ -110,4 +118,5 @@ class MachineControlPanelWidget(QWidget):
         self.ml_tab.update_lock_state(is_busy)
         self.stage_cal_tab.update_lock_state(is_busy)
         self.config_tab.update_lock_state(is_busy)
+        self.map_tab.update_lock_state(is_busy)
 

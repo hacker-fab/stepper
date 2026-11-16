@@ -1064,7 +1064,7 @@ class TestStageCalibrationUI(unittest.TestCase):
         bridge = QtEngineBridge(engine)
 
         panel = MachineControlPanelWidget(engine, bridge)
-        self.assertEqual(panel.tabs.count(), 6)
+        self.assertEqual(panel.tabs.count(), 7)
         self.assertEqual(panel.tabs.tabText(4), "Stage Calibration")
         self.assertEqual(panel.tabs.tabText(5), "Machine Config")
         self.assertIsInstance(panel.stage_cal_tab, StageCalibrationTabWidget)

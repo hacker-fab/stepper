@@ -1,4 +1,5 @@
 from .autofocus import AutofocusOperation
+from .camera_map import FinishedPieceOperation, MapAreaOperation, PatternTilesOperation
 from .chip_z_leveling import (
     ChipZLevelingOperation,
     ExposeMarkerAndRecordOperation,
@@ -27,6 +28,9 @@ __all__ = [
     "JogOperation",
     "HomeOperation",
     "AutofocusOperation",
+    "MapAreaOperation",
+    "PatternTilesOperation",
+    "FinishedPieceOperation",
     "OpticsCalibrationOperation",
     "ProjectorCameraCalibrationOperation",
     "ProcessCalibrationOperation",

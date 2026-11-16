@@ -37,3 +37,9 @@ stepper_captures
 
 # Mac Hidden files
 .DS_Store
+
+# camera map runs (photos, stitched maps, measured calibration)
+src/map_runs/
+
+# tile pattern samples for the Map + Tiling tab
+!assets/tiling_samples/*.png

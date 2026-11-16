@@ -305,13 +305,14 @@ class TestMachineControlPanelTabs(unittest.TestCase):
         panel = MachineControlPanelWidget(engine, bridge)
 
         # Check tab widget
-        self.assertEqual(panel.tabs.count(), 6)
+        self.assertEqual(panel.tabs.count(), 7)
         self.assertEqual(panel.tabs.tabText(0), "Manual Control")
         self.assertEqual(panel.tabs.tabText(1), "Optics Calibration")
         self.assertEqual(panel.tabs.tabText(2), "Process Calibration")
         self.assertEqual(panel.tabs.tabText(3), "ML Data Collection")
         self.assertEqual(panel.tabs.tabText(4), "Stage Calibration")
         self.assertEqual(panel.tabs.tabText(5), "Machine Config")
+        self.assertEqual(panel.tabs.tabText(6), "Map + Tiling")
 
         # Check separate Autofocus controls
         self.assertTrue(hasattr(panel.manual_tab, "btn_autofocus"))
