@@ -77,9 +77,13 @@ class CameraModule(EngineModule):
         return ((u - 0.5) * float(w), (v - 0.5) * float(h))
 
     def get_primary_crosshair_offset_um(self, camera_pixel_size: float) -> Tuple[float, float]:
-        """Returns primary crosshair offset (dx_um, dy_um) from camera center in µm."""
+        """Returns primary crosshair offset (dx_um, dy_um) from camera center in µm, in corrected-stage directions
+        (core.coordinate_system.CAMERA_V_TO_STAGE_Y: which way +y runs in the picture)."""
+        from core import coordinate_system
+
         dx_px, dy_px = self.get_primary_crosshair_offset_px()
-        return (dx_px * float(camera_pixel_size), dy_px * float(camera_pixel_size))
+        s = float(camera_pixel_size)
+        return (dx_px * s, coordinate_system.CAMERA_V_TO_STAGE_Y * dy_px * s)
 
     @abstractmethod
     def open(self) -> bool:

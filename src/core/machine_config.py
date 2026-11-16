@@ -122,6 +122,9 @@ class ExposureMachineConfig:
 class StageCalibrationMachineConfig:
     calibration_file_path: str = "stage_calibration.json"
     camera_pixel_size: float = 1.0
+    # True: stage +y moves the camera view up the chip (picture up = +y, picture right = +x), as on the Hacker Fab
+    # stepper and in the old UI.  False: picture down = +y (the earlier assumption of core.coordinate_system).
+    stage_y_up_in_camera: bool = True
     additional_stage_rotation_deg: float = 0.0
     additional_stage_skew: float = 0.0
     additional_stage_scale_x: float = 1.0
@@ -139,6 +142,7 @@ class StageCalibrationMachineConfig:
         return cls(
             calibration_file_path=str(d.get("calibration_file_path", "stage_calibration.json")),
             camera_pixel_size=float(pixel_size),
+            stage_y_up_in_camera=bool(d.get("stage_y_up_in_camera", True)),
             additional_stage_rotation_deg=float(rot_deg),
             additional_stage_skew=float(skew),
             additional_stage_scale_x=float(scale_x),
@@ -198,6 +202,7 @@ class MachineConfig:
             "stage_calibration": {
                 "calibration_file_path": self.stage_calibration.calibration_file_path,
                 "camera_pixel_size": self.stage_calibration.camera_pixel_size,
+                "stage_y_up_in_camera": self.stage_calibration.stage_y_up_in_camera,
                 "additional_stage_rotation_deg": self.stage_calibration.additional_stage_rotation_deg,
                 "additional_stage_skew": self.stage_calibration.additional_stage_skew,
                 "additional_stage_scale_x": self.stage_calibration.additional_stage_scale_x,

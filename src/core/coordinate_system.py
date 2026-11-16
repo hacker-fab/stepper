@@ -3,6 +3,16 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 
+# Which way the stage's +y runs in the camera picture.  -1: picture up = +y (stage +y moves the view up the chip,
+# picture right = +x); +1: picture down = +y.  Set from machine_config.stage_calibration.stage_y_up_in_camera by
+# the engine (set_stage_y_up); every camera px <-> corrected-stage conversion below goes through it.
+CAMERA_V_TO_STAGE_Y = 1.0
+
+
+def set_stage_y_up(y_up: bool) -> None:
+    global CAMERA_V_TO_STAGE_Y
+    CAMERA_V_TO_STAGE_Y = -1.0 if y_up else 1.0
+
 
 def apply_homography_2d(
     points: Union[np.ndarray, Sequence[Tuple[float, float]]],
@@ -83,16 +93,17 @@ def build_camera_to_corr_stage_matrix(
 
     Camera center (cam_w / 2, cam_h / 2) corresponds to stage_xy_corr.
     x_corr = stage_x + (u - cam_w / 2) * camera_pixel_size
-    y_corr = stage_y + (v - cam_h / 2) * camera_pixel_size
+    y_corr = stage_y + CAMERA_V_TO_STAGE_Y * (v - cam_h / 2) * camera_pixel_size
     """
     cam_w, cam_h = float(camera_size[0]), float(camera_size[1])
     s = float(camera_pixel_size)
     sx, sy = float(stage_xy_corr[0]), float(stage_xy_corr[1])
 
+    sv = CAMERA_V_TO_STAGE_Y * s
     return np.array(
         [
             [s, 0.0, sx - 0.5 * cam_w * s],
-            [0.0, s, sy - 0.5 * cam_h * s],
+            [0.0, sv, sy - 0.5 * cam_h * sv],
             [0.0, 0.0, 1.0],
         ],
         dtype=np.float64,

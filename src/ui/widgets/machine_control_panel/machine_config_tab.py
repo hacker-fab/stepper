@@ -5,6 +5,7 @@ from typing import Any, List, Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFormLayout,
@@ -167,6 +168,9 @@ class MachineConfigTabWidget(QScrollArea):
         self.spin_camera_pixel_size.setSuffix(" µm/px")
         self.spin_camera_pixel_size.valueChanged.connect(self._on_ui_changed)
         stage_cal_layout.addRow("Camera Pixel Size:", self.spin_camera_pixel_size)
+        self.chk_stage_y_up = QCheckBox("Stage +Y moves the camera view up (picture up = +Y, right = +X)")
+        self.chk_stage_y_up.toggled.connect(self._on_ui_changed)
+        stage_cal_layout.addRow("Axes:", self.chk_stage_y_up)
 
         self.spin_stage_rotation = QDoubleSpinBox()
         self.spin_stage_rotation.setRange(-180.0, 180.0)
@@ -270,6 +274,7 @@ class MachineConfigTabWidget(QScrollArea):
             sc = config.stage_calibration
             self.txt_cal_file.setText(sc.calibration_file_path)
             self.spin_camera_pixel_size.setValue(sc.camera_pixel_size)
+            self.chk_stage_y_up.setChecked(bool(sc.stage_y_up_in_camera))
             self.spin_stage_rotation.setValue(sc.additional_stage_rotation_deg)
             self.spin_stage_skew.setValue(sc.additional_stage_skew)
             self.spin_stage_scale_x.setValue(sc.additional_stage_scale_x)
@@ -348,6 +353,10 @@ class MachineConfigTabWidget(QScrollArea):
 
         cfg.stage_calibration.calibration_file_path = self.txt_cal_file.text().strip()
         cfg.stage_calibration.camera_pixel_size = self.spin_camera_pixel_size.value()
+        cfg.stage_calibration.stage_y_up_in_camera = self.chk_stage_y_up.isChecked()
+        from core import coordinate_system
+
+        coordinate_system.set_stage_y_up(cfg.stage_calibration.stage_y_up_in_camera)
         cfg.stage_calibration.additional_stage_rotation_deg = self.spin_stage_rotation.value()
         cfg.stage_calibration.additional_stage_skew = self.spin_stage_skew.value()
         cfg.stage_calibration.additional_stage_scale_x = self.spin_stage_scale_x.value()
@@ -465,6 +474,7 @@ class MachineConfigTabWidget(QScrollArea):
             self.txt_cal_file,
             self.btn_browse_cal,
             self.spin_camera_pixel_size,
+            self.chk_stage_y_up,
             self.spin_stage_rotation,
             self.spin_stage_skew,
             self.spin_stage_scale_x,

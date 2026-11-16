@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from projector import ProjectorController
     from stage_control.stage_controller import StageController
 
+from . import coordinate_system
 from .chip_project import ChipProgress, ChipProject
 from .events import Event, EventBus
 from .machine_config import MachineConfig
@@ -60,6 +61,7 @@ class StepperEngine:
 
         if self.camera is not None:
             self.camera.set_flip_mode(self.machine_config.optics.camera_flip_mode)
+        coordinate_system.set_stage_y_up(self.machine_config.stage_calibration.stage_y_up_in_camera)
 
         # Auto-load stage calibration from config if available
         self._init_stage_calibration()
@@ -119,6 +121,7 @@ class StepperEngine:
         self.context.machine_config = config
         if self.camera is not None:
             self.camera.set_flip_mode(config.optics.camera_flip_mode)
+        coordinate_system.set_stage_y_up(config.stage_calibration.stage_y_up_in_camera)
         if self.project is not None:
             self.project.machine_config = config
             self.project.invalidate_all_tile_caches()
