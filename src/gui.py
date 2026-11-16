@@ -3886,7 +3886,7 @@ def run_map_and_placement(
     if not result.ok:
         messagebox.showwarning("Camera map", "\n".join(result.report()) + f"\n\nPhotos saved in:\n{recorder.dir}")
         return None
-    if result.stage_px is not None:  # the next map starts from what this one measured
+    if result.calibration_trusted():  # the next map starts from what this one measured
         save_calibration(stage_px=list(result.stage_px), stage_px_cam_size=list(cam_size))
 
     # the map is good: now (and only now) the tiles can be inserted

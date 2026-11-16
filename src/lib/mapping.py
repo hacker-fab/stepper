@@ -276,6 +276,76 @@ def register_pair(
     return Registration(shift, peak_c, second, ok, reason, fine_peak=peak)
 
 
+def register_wide(
+    ref: np.ndarray,
+    new: np.ndarray,
+    predicted: Tuple[float, float],
+    max_dev_px: float,
+    strip_px: int = 64,
+    down: int = 4,
+    min_peak: float = 0.5,
+    min_gap: float = 0.05,
+) -> Registration:
+    """Second try when register_pair finds nothing near the prediction: a thin strip of ``new`` along the edge
+    it shares with ``ref`` is searched up to ``max_dev_px`` from where the prediction puts it.
+
+    register_pair's template is the predicted overlap minus its search margin, so its search radius is capped by
+    the overlap; when the stage scale is still unknown the true position can lie outside it (the 2026-11-16 map:
+    vertical neighbours predicted 92 px short and 73 px sideways of where they matched at 0.95).  A strip needs
+    only a sliver of real overlap, so it can be searched much further."""
+    H, W = ref.shape
+    tx, ty = predicted
+    if abs(tx) >= abs(ty):  # left / right neighbour: a vertical strip at the shared edge of the new frame
+        trim = int(0.15 * H)
+        x0 = 4 if tx > 0 else W - 4 - strip_px
+        box = (x0, trim, x0 + strip_px, H - trim)
+    else:  # above / below
+        trim = int(0.15 * W)
+        y0 = 4 if ty > 0 else H - 4 - strip_px
+        box = (trim, y0, W - trim, y0 + strip_px)
+    bx0, by0, bx1, by1 = box
+    tw, th = (bx1 - bx0) // down * down, (by1 - by0) // down * down
+    templ = new[by0 : by0 + th, bx0 : bx0 + tw]
+    ex, ey = bx0 + tx, by0 + ty  # where the strip's top-left should be in ref
+    rx0, ry0 = int(max(0, math.floor(ex - max_dev_px))), int(max(0, math.floor(ey - max_dev_px)))
+    rx1, ry1 = int(min(W, math.ceil(ex + max_dev_px) + tw)), int(min(H, math.ceil(ey + max_dev_px) + th))
+    if rx1 - rx0 < tw + 2 * down or ry1 - ry0 < th + 2 * down:
+        return Registration(predicted, 0.0, 0.0, False, "wide search: the strip does not fit in the neighbour")
+    region = ref[ry0:ry1, rx0:rx1]
+    d = down
+    tc = cv2.resize(templ, (tw // d, th // d), interpolation=cv2.INTER_AREA)
+    rc = cv2.resize(region, ((rx1 - rx0) // d, (ry1 - ry0) // d), interpolation=cv2.INTER_AREA)
+    if rc.shape[0] < tc.shape[0] or rc.shape[1] < tc.shape[1]:
+        return Registration(predicted, 0.0, 0.0, False, "wide search: the strip does not fit in the neighbour")
+    res = np.nan_to_num(cv2.matchTemplate(rc, tc, cv2.TM_CCOEFF_NORMED), nan=-1.0, posinf=-1.0, neginf=-1.0)
+    v, u = np.unravel_index(int(np.argmax(res)), res.shape)
+    peak_c = float(res[v, u])
+    second = _second_peak(res, int(v), int(u))
+    # refine at full resolution around the coarse peak
+    m = d + 1
+    fx, fy = rx0 + u * d, ry0 + v * d
+    sx0, sy0 = max(0, fx - m), max(0, fy - m)
+    sx1, sy1 = min(W, fx + tw + m), min(H, fy + th + m)
+    fine = np.nan_to_num(cv2.matchTemplate(ref[sy0:sy1, sx0:sx1], templ, cv2.TM_CCOEFF_NORMED), nan=-1.0)
+    vf, uf = np.unravel_index(int(np.argmax(fine)), fine.shape)
+
+    def sub(a: float, b: float, c: float) -> float:
+        den = a - 2 * b + c
+        return 0.0 if abs(den) < 1e-9 else float(np.clip(0.5 * (a - c) / den, -0.5, 0.5))
+
+    dx = sub(fine[vf, uf - 1], fine[vf, uf], fine[vf, uf + 1]) if 0 < uf < fine.shape[1] - 1 else 0.0
+    dy = sub(fine[vf - 1, uf], fine[vf, uf], fine[vf + 1, uf]) if 0 < vf < fine.shape[0] - 1 else 0.0
+    shift = (sx0 + uf + dx - bx0, sy0 + vf + dy - by0)
+    ok = peak_c >= min_peak and (peak_c - second) >= min_gap
+    if peak_c < min_peak:
+        reason = f"wide search: weak match (score {peak_c:.2f} < {min_peak:.2f})"
+    elif not ok:
+        reason = f"wide search: ambiguous match (best {peak_c:.2f} vs next {second:.2f})"
+    else:
+        reason = f"found by the wide search, {math.hypot(shift[0] - tx, shift[1] - ty):.0f} px from the prediction"
+    return Registration(shift, peak_c, second, ok, reason, fine_peak=float(fine[vf, uf]))
+
+
 # --------------------------------------------------------------------------------------
 # The map
 # --------------------------------------------------------------------------------------
@@ -312,6 +382,8 @@ class MapConfig:
     # A low-confidence match (weak or ambiguous) does not stop the map: that overlap uses the stage-predicted
     # position instead, with a small weight in the solve so real matches win.  False = stop the map instead.
     stage_fallback: bool = True
+    # before falling back: search a thin strip along the shared edge this far from the prediction (0 = off)
+    wide_search_px: int = 240
     estimate_weight: float = 0.05  # solve weight of a stage estimate (real matches weigh their score, 0.5-1)
     ambiguity: str = "reject"  # 'reject' or 'stage_prior' (see register_pair prefer_prior; finished-piece scans)
     # time model (estimates; the real run reports measured compute time on top)
@@ -437,6 +509,16 @@ class MapResult:
     captured: int = 0
     frames: Dict[Tile, np.ndarray] = field(default_factory=dict)  # the raw camera photos (for run folders)
     photo_wall_s: List[float] = field(default_factory=list)  # measured seconds per photo (move+settle+focus+grab+register)
+    stage_px_axes: Tuple[bool, bool] = (False, False)  # stage x / y really measured (a matched step along it)
+
+    def calibration_trusted(self) -> bool:
+        """Good enough to store as this machine's camera calibration: both stage axes measured by matches, no
+        overlap placed from the stage, and at least one left/top check that agrees (none that disagrees)."""
+        return (
+            self.ok and self.stage_px is not None and all(self.stage_px_axes)
+            and not any(p.estimated for p in self.pairs)
+            and bool(self.checks) and all(c.passed for c in self.checks)
+        )
 
     def matrix(self) -> Matrix:
         return self.stage_px if self.stage_px is not None else nominal_stage_px(self.cfg)
@@ -702,6 +784,11 @@ def map_area(
         m = m_now[0]
         return (m[0] * dx + m[1] * dy, m[2] * dx + m[3] * dy)
 
+    def axis_known(pred_px: Tuple[float, float]) -> bool:
+        """Has a matched step along this step's main stage axis been learned yet?"""
+        horizontal = abs(pred_px[0]) >= abs(pred_px[1])
+        return any(abs(d[0 if horizontal else 1]) > 10.0 for d, _ in steps)
+
     def learn(batch: List[PairMeasurement]) -> None:
         for p in batch:
             if not p.estimated:
@@ -766,10 +853,31 @@ def map_area(
             est: Dict[str, Tuple[float, float]] = {}
             for kind, nb in neighbours:
                 pred = predicted(nb, tile)
+                # search window from this pair's own predicted overlap (once the axis is learned it is accurate;
+                # the planned overlap can be far off before the stage scale is known)
+                horiz = abs(pred[0]) >= abs(pred[1])
+                ov = cfg.cam_size[0 if horiz else 1] - abs(pred[0 if horiz else 1])
+                radius = int(max(16, min(search_eff, ((ov - 96) // 2) // 4 * 4)))
                 reg = register_pair(
-                    prep[nb], prep[tile], pred, search_eff, min_peak=cfg.min_peak,
+                    prep[nb], prep[tile], pred, radius, min_peak=cfg.min_peak,
                     prefer_prior=(cfg.ambiguity == "stage_prior"),
                 )
+                # Wide search: when the normal one found nothing, and always on the first step along an axis whose
+                # scale is not known yet (its prediction can be ~100 px off, and a false match inside the normal
+                # window must not win over the real one just outside it)
+                first_on_axis = not axis_known(pred)
+                if (not reg.ok or first_on_axis) and cfg.wide_search_px > 0 and cfg.ambiguity != "stage_prior":
+                    wide = register_wide(prep[nb], prep[tile], pred, cfg.wide_search_px, min_peak=cfg.min_peak)
+                    if wide.ok:
+                        # a thin strip can match the wrong place: confirm with the whole overlap at that position
+                        check = register_pair(prep[nb], prep[tile], wide.shift, 16, min_peak=cfg.min_peak + 0.1)
+                        if check.ok and (not reg.ok or check.peak > reg.peak):
+                            check.reason = wide.reason
+                            reg = check
+                        elif not reg.ok:
+                            reg.reason = f"{reg.reason}; wide search match not confirmed by the whole overlap ({check.reason})"
+                    elif not reg.ok:
+                        reg.reason = f"{reg.reason}; {wide.reason}"
                 if reg.ok or not cfg.stage_fallback:
                     pm = PairMeasurement(nb, tile, kind, pred, reg.shift, reg.peak, reg.second, reg.ok, reg.reason)
                 else:
@@ -848,7 +956,10 @@ def map_area(
     cw, ch = cfg.cam_size
     tiles = list(plan)
     centres = [(solved[t][0] + cw / 2.0, solved[t][1] + ch / 2.0) for t in tiles]
-    fit = fit_stage_px_absolute([plan[t] for t in tiles], centres)
+    # stage estimates sit exactly where the old matrix predicts, so they would pull a fit to all positions back
+    # toward it: with any estimate in the map, only the matched steps are used
+    any_estimate = any(p.estimated for p in pairs)
+    fit = None if any_estimate else fit_stage_px_absolute([plan[t] for t in tiles], centres)
     if fit is not None:
         m, off = fit
     else:
@@ -856,8 +967,10 @@ def map_area(
         offs = [(m[0] * plan[t][0] + m[1] * plan[t][1] - c[0], m[2] * plan[t][0] + m[3] * plan[t][1] - c[1]) for t, c in zip(tiles, centres)]
         off = (float(np.mean([o[0] for o in offs])), float(np.mean([o[1] for o in offs])))
     measured = fit is not None or bool(steps)
+    axes = (any(abs(d[0]) > 10.0 for d, _ in steps), any(abs(d[1]) > 10.0 for d, _ in steps))
     if measured:
-        say(f"{cfg.label}: camera vs stage, measured: {describe_stage_px(m, sgn)}")
+        say(f"{cfg.label}: camera vs stage, measured: {describe_stage_px(m, sgn)}"
+            + ("" if all(axes) else f" (not measured along stage {'x' if not axes[0] else 'y'}: kept the previous value)"))
     compute_s += time.perf_counter() - t0
     note(1.0, "map complete")
     wall_stitch = time.perf_counter() - t_stitch
@@ -871,7 +984,7 @@ def map_area(
             "wall_s": time.perf_counter() - t_start, "wall_photos_s": sum(photo_wall), "wall_autofocus_s": af_wall,
             "wall_stitch_s": wall_stitch,
         },
-        len(raw), dict(raw), list(photo_wall),
+        len(raw), dict(raw), list(photo_wall), stage_px_axes=axes,
     )
 
 

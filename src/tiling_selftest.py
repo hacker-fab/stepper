@@ -203,18 +203,18 @@ def test_left_top_check_catches_a_false_lock() -> None:
 
     try:
         mapping.register_pair = make({5})  # wrong once: caught, re-captured, then fine
-        _, _, res = _run(chip)
+        _, _, res = _run(chip, cfg=MapConfig(wide_search_px=0))  # the call numbering assumes one search per pair
         assert res.ok, res.message
         state["n"] = 0
         mapping.register_pair = make({5, 7})  # wrong on the retry too: that tile is placed from the stage
-        _, _, res = _run(chip)
+        _, _, res = _run(chip, cfg=MapConfig(wide_search_px=0))  # the call numbering assumes one search per pair
         failed = [c for c in res.checks if not c.passed]
         assert res.ok and len(failed) == 1 and failed[0].delta_um > 3.0, res.report()
         bad = failed[0].tile
         assert all(p.estimated for p in res.pairs if p.b == bad) and not any(p.estimated for p in res.pairs if p.b != bad)
         state["n"] = 0
         mapping.register_pair = make({5, 7})  # strict mode: the map stops
-        _, _, res = _run(chip, cfg=MapConfig(stage_fallback=False))
+        _, _, res = _run(chip, cfg=MapConfig(stage_fallback=False, wide_search_px=0))
         assert not res.ok and "left and top disagree" in res.message, res.message
     finally:
         mapping.register_pair = orig
@@ -307,6 +307,29 @@ def test_projector_calibration_from_the_autofocus_grid() -> None:
         assert np.abs(np.array(cal.b) - b).max() < 2.0, (cal.b, b)
         off = cal.frame_centre_offset_px()
         assert abs(off[0] - 23.0) < 1.0 and abs(off[1] + 17.0) < 1.0, off
+
+
+def test_wide_search_finds_neighbours_the_prediction_misses() -> None:
+    """2026-11-16 on the stepper: with no camera calibration stored yet, every vertical neighbour was predicted
+    ~117 px from where it matched at 0.95, outside the search window, so the map fell back to the stage.  The
+    wide strip search finds them, and only a map that matched both axes is good enough to store."""
+    imgs, geo = _load_samples()
+    pm = build_placement_map(geo)
+    cam = (1351, 929)  # the stepper's cropped photo
+    rig = VirtualRig(VirtualChip(pm.area_size_um, seed=11), center_um=CENTER, seed=4, true_um_per_px=0.595,
+                     rot_deg=-5.0, cam_size=cam)
+    area = scan_area_um(pm, MapConfig(cam_size=cam))  # what Map + Placement maps for these tiles
+    mr = map_area(rig, MapConfig(cam_size=cam, rows=3, cols=3), area, CENTER)
+    assert mr.ok and not any(p.estimated for p in mr.pairs), mr.report()
+    assert any("wide search" in p.reason for p in mr.pairs), [p.reason for p in mr.pairs]
+    assert mr.stage_px_axes == (True, True)
+    m = np.array(mr.stage_px).reshape(2, 2)
+    assert abs(1 / np.linalg.norm(m[:, 1]) - 0.595) < 0.01, m
+    assert mr.calibration_trusted(), mr.report()
+    # without the wide search the same map mostly falls back to the stage (and one false vertical match would
+    # give stage y a wrong scale): such a map must never be stored as the camera calibration
+    off = map_area(rig, MapConfig(cam_size=cam, rows=3, cols=3, wide_search_px=0), area, CENTER)
+    assert sum(p.estimated for p in off.pairs) >= 5 and not off.calibration_trusted(), off.report()
 
 
 def test_ui() -> None:
@@ -1218,6 +1241,7 @@ def main() -> int:
         test_area_for_tiles_plus_one_frame, test_map_grid_is_automatic_and_steps_at_most_three_quarters,
         test_autofocus_after_moves, test_map_measures_the_real_camera_scale_and_rotation,
         test_focus_prediction_and_missed_focus, test_projector_calibration_from_the_autofocus_grid,
+        test_wide_search_finds_neighbours_the_prediction_misses,
         test_earlier_crosses_logic, test_two_areas_cross_on_off_and_both_finished_pieces_mapped,
         test_yolo_model_as_cross_seed, test_ui_area_dialog_and_map_before_tiles, test_machine_flow_with_fake_stepper,
         test_ui,
