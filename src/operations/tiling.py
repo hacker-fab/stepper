@@ -21,8 +21,11 @@ class LayerExposureOperation(Operation):
         origin_mode: str = "auto",
         origin_index: Optional[int] = None,
         autofocus: bool = True,
+        find_markers: bool = True,
     ):
         super().__init__("Layer Exposure")
+        # later layers: find both developed markers automatically first, unless already found for this layer
+        self.find_markers = bool(find_markers)
         self.layer_index = int(layer_index)
         self.settings = settings
         self.uv_z_offset = uv_z_offset
@@ -56,8 +59,32 @@ class LayerExposureOperation(Operation):
             report_progress(1.0, msg)
             return msg
 
-        if context.camera is not None and getattr(context.camera, "_last_frame_size", None):
-            project.camera_size = context.camera._last_frame_size
+        if self.find_markers and chip_progress.markers_need_finding(self.layer_index):
+            from operations.camera_map import CameraMapSession
+            from operations.layer_markers import FindMarkersOperation
+
+            report_progress(0.0, "Finding the layer markers on the developed chip...")
+            finder = FindMarkersOperation(CameraMapSession())
+            self._current_sub_op = finder
+            try:
+                err = finder.execute(context, sub_progress(report_progress, 0.0, 0.1))
+            except Exception as e:  # noqa: BLE001
+                err = str(e)
+            finally:
+                self._current_sub_op = None
+            if self.is_aborted:
+                return "Layer exposure aborted"
+            if err:
+                msg = (
+                    f"Could not find the layer markers automatically, nothing exposed:\n{err}\n"
+                    "Jog onto marker 1 and use Find Markers with 'start at the current position' "
+                    "(Map + Tiling tab), or Locate Chip Marker."
+                )
+                if context.warning_callback:
+                    context.warning_callback(msg)
+                report_progress(1.0, msg)
+                return msg
+            print("\n".join(finder.session.last_lines), flush=True)
 
         project.select_layer(self.layer_index)
         layer = project.layers[self.layer_index]

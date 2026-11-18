@@ -360,7 +360,8 @@ class MapTilingTabWidget(QScrollArea):
             self.lbl_markers.setText(
                 "Markers recorded. "
                 + (f"Found on this layer (chip turned {cp.get_rotation_deg():+.3f}°)." if aligned
-                   else "Next layer: develop, put the chip back near where it was, then Find Markers.")
+                   else "Next layer: develop and put the chip back near where it was. Exposing a later layer "
+                        "finds both markers automatically first (or use Find Markers here).")
             )
         else:
             self.lbl_markers.setText("No markers yet: they are exposed with this layer's tiles (or with the button below).")

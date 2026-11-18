@@ -81,6 +81,20 @@ class ChipProgress:
     pattern_transforms_chip: List[Optional[List[List[float]]]] = field(default_factory=list)
     exposure_history: List[ExposureRecord] = field(default_factory=list)
     events: Optional[EventBus] = field(default=None, repr=False, compare=False)
+    # when a marker was last recorded or located in this session (not saved: a chip that was taken off, e.g. to
+    # develop, must be found again); see markers_need_finding / LayerExposureOperation(find_markers=...)
+    markers_located_at: Optional[datetime] = field(default=None, repr=False, compare=False)
+
+    def markers_need_finding(self, layer_index: int) -> bool:
+        """True when a later layer should find the markers first: they are recorded, and either were not
+        located in this session or another layer was exposed since (the chip was off to be developed)."""
+        if layer_index <= 0 or not self.has_reference_markers():
+            return False
+        if self.markers_located_at is None:
+            return True
+        return any(
+            r.time > self.markers_located_at and r.layer_index != layer_index for r in self.exposure_history
+        )
 
     def has_reference_markers(self) -> bool:
         """Returns True if both reference marker positions are stored in chip-space."""
@@ -110,6 +124,7 @@ class ChipProgress:
             raise ValueError(f"Marker index must be 1 or 2, got {idx}")
 
         pt = (float(corr_xy[0]), float(corr_xy[1]))
+        self.markers_located_at = datetime.now()
         if not self.has_reference_markers():
             if idx == 1:
                 self.marker1_chip = pt
@@ -224,6 +239,7 @@ class ChipProgress:
         self.pattern_sizes_chip.clear()
         self.pattern_transforms_chip.clear()
         self.exposure_history.clear()
+        self.markers_located_at = None
         if self.events is not None:
             self.events.emit(Event.EXPOSURE_HISTORY_CHANGED, self.exposure_history)
             self.events.emit(Event.CHIP_PROGRESS_CHANGED, self)
