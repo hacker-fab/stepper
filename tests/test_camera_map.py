@@ -432,3 +432,100 @@ class MapTilingTabTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StageAxesTest(unittest.TestCase):
+    """+y moves the chip down (the view pans up the chip), +x pans the view right, on every path."""
+
+    def setUp(self):
+        from core import coordinate_system
+
+        coordinate_system.set_stage_y_up(True)
+        self.addCleanup(coordinate_system.set_stage_y_up, True)
+
+    def make_omm(self):
+        import stage_control.omm_stage as omm_mod
+
+        class FakeOMM:
+            def __init__(self, *a):
+                self.pos = [0.0, 0.0, 0.0]  # motor mm
+
+            def move_to(self, x, y, z, f, blocking=True):
+                self.pos = [x, y, z]
+                return True
+
+            def wait_for_stop(self):
+                pass
+
+            def read_current_position(self):
+                return tuple(self.pos)
+
+        with mock.patch.object(omm_mod, "OpenMicroStageInterface", FakeOMM):
+            return omm_mod.OMMStage(-1.0)
+
+    def test_omm_axes_follow_the_camera(self):
+        st = self.make_omm()
+        st.move_absolute({"x": 0.0, "y": 100.0, "z": 0.0})
+        # the OMM's motor +X moves the view down and +Y moves it left (old UI): view up = motor -X
+        self.assertAlmostEqual(st.omm.pos[0], -0.100)
+        self.assertAlmostEqual(st.omm.pos[1], 0.0)
+        st.move_absolute({"x": 250.0, "y": 100.0})
+        self.assertAlmostEqual(st.omm.pos[1], -0.250)  # view right = motor -Y
+        x, y, _ = st.get_raw_position()
+        self.assertAlmostEqual(x, 250.0)
+        self.assertAlmostEqual(y, 100.0)
+        st.move_relative({"y": -40.0})
+        self.assertAlmostEqual(st.get_raw_position()[1], 60.0)
+
+    def legacy_calibration(self):
+        """A calibration measured on the motor axes: a slightly distorted 3 x 4 grid and a camera matrix."""
+        from stage_control.calibration import StageCalibration, StageCalibrationPoint
+
+        pts = []
+        for r in range(3):
+            for c in range(4):
+                raw = (-1500.0 + 1000.0 * c, -1000.0 + 1000.0 * r)
+                corr = (raw[0] + 3.0 * math.sin(raw[1] / 900.0), raw[1] + 0.002 * raw[0] + 2.0)
+                pts.append(StageCalibrationPoint((r, c), r * 4 + c, raw, corr, 10.0 + 0.01 * raw[0] - 0.02 * raw[1]))
+        # camera um (picture down = +y) -> motor um: the motor axes are swapped and reversed vs the camera
+        cam_to_motor = [[0.0, 1.0], [-1.0, 0.0]]
+        return StageCalibration((3, 4), pts, stage_type="OMMStage", cam_to_stage_matrix=cam_to_motor,
+                                additional_rotation_deg=0.3, additional_scale_x=1.01, additional_scale_y=0.99)
+
+    def test_a_motor_axes_calibration_is_converted_when_applied(self):
+        old = self.legacy_calibration()
+        new = self.legacy_calibration()
+        st = self.make_omm()
+        st.set_calibration(new)
+        self.assertTrue(new.converted_from_legacy)
+        self.assertEqual(new.raw_axes, st.raw_axes)
+        a = np.array([[0.0, -1.0], [-1.0, 0.0]])
+        for motor in [(-1200.0, -700.0), (300.0, 250.0), (1400.0, 900.0), (0.0, 0.0)]:
+            cam_aligned = tuple(a @ np.array(motor))
+            # the same physical place has the same corrected (camera-frame) coordinates
+            np.testing.assert_allclose(new.forward_map_xy(*cam_aligned), old.forward_map_xy(*motor), atol=1e-6)
+            self.assertAlmostEqual(new.get_base_z_offset_raw(*cam_aligned), old.get_base_z_offset_raw(*motor), places=6)
+            corr = old.forward_map_xy(*motor)
+            np.testing.assert_allclose(new.inverse_map_xy(*corr), cam_aligned, atol=1e-3)
+        # applied once: a second stage does not convert it again, and the file keeps the axes
+        st2 = self.make_omm()
+        st2.set_calibration(new)
+        path = os.path.join(tempfile.mkdtemp(), "cal.json")
+        new.save_to_json(path)
+        from stage_control.calibration import StageCalibration
+
+        again = StageCalibration.load_from_json(path)
+        self.assertEqual(again.raw_axes, st.raw_axes)
+        st2.set_calibration(again)
+        self.assertFalse(again.converted_from_legacy)
+
+    def test_corrected_plus_y_moves_the_view_up(self):
+        """With an XY calibration the corrected frame is the camera's: corrected +y must still be view up."""
+        from stage_control.calibration import StageCalibration, StageCalibrationPoint
+
+        pts = [StageCalibrationPoint((r, c), r * 2 + c, (1000.0 * c, 1000.0 * r), (1000.0 * c, 1000.0 * r), 0.0)
+               for r in range(2) for c in range(2)]
+        # camera-aligned stage: camera um with picture down = +y -> stage um with view up = +y
+        cal = StageCalibration((2, 2), pts, cam_to_stage_matrix=[[1.0, 0.0], [0.0, -1.0]], raw_axes="x")
+        np.testing.assert_allclose(cal.forward_map_xy(300.0, 700.0), (300.0, 700.0), atol=1e-6)
+        np.testing.assert_allclose(cal.inverse_map_xy(300.0, 700.0), (300.0, 700.0), atol=1e-3)

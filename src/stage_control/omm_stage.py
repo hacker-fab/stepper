@@ -34,10 +34,20 @@ class Position:
 
 
 class OMMStage(StageController):
-    """Open Micro Manipulator stage controller implementation."""
+    """Open Micro Manipulator stage controller implementation.
 
-    def __init__(self, z_max: float = -1.0):
+    Axes: the OMM is mounted swapped and reversed relative to the camera (motor +X moves the view down, motor +Y
+    moves it left).  With ``camera_aligned`` (the default, as in the old UI) every coordinate this class takes
+    or returns is camera-aligned instead: +x pans the view right, +y moves the chip down so the view pans up the
+    chip.  motor_x = -y, motor_y = -x (and back).  Stage calibrations measured on the motor axes are converted
+    when applied (StageCalibration.raw_axes)."""
+
+    RAW_AXES_CAMERA = "omm-camera-aligned-v1"
+
+    def __init__(self, z_max: float = -1.0, camera_aligned: bool = True):
         super().__init__()
+        self.camera_aligned = bool(camera_aligned)
+        self.raw_axes = self.RAW_AXES_CAMERA if self.camera_aligned else ""
         self._current_position: Position = Position(0.0, 0.0, 0.0)
         self.omm = OpenMicroStageInterface(False, False) if OpenMicroStageInterface else None
         self._z_max = z_max
@@ -86,11 +96,23 @@ class OMMStage(StageController):
         self._update_position()
         return True
 
+    # camera-aligned (x, y) <-> motor (x, y): motor_x = -y, motor_y = -x; the map is its own inverse
+    def _to_motor_xy(self, x: Optional[float], y: Optional[float]) -> tuple[Optional[float], Optional[float]]:
+        if not self.camera_aligned:
+            return x, y
+        return (None if y is None else -y), (None if x is None else -x)
+
+    def _from_motor_xy(self, mx: float, my: float) -> tuple[float, float]:
+        if not self.camera_aligned:
+            return mx, my
+        return -my, -mx
+
     def _move_relative_raw(self, microns: dict[str, float]) -> bool:
         self._update_position()
 
-        x_um = microns.get("x", microns.get("X", 0.0))
-        y_um = microns.get("y", microns.get("Y", 0.0))
+        x_um, y_um = self._to_motor_xy(
+            microns.get("x", microns.get("X", 0.0)), microns.get("y", microns.get("Y", 0.0))
+        )
         z_um = microns.get("z", microns.get("Z", 0.0))
         f = microns.get("F", DEFAULT_FEED_RATE)
 
@@ -103,8 +125,9 @@ class OMMStage(StageController):
     def _move_absolute_raw(self, microns: dict[str, float]) -> bool:
         self._update_position()
 
-        x_um = microns.get("x", microns.get("X", None))
-        y_um = microns.get("y", microns.get("Y", None))
+        x_um, y_um = self._to_motor_xy(
+            microns.get("x", microns.get("X", None)), microns.get("y", microns.get("Y", None))
+        )
         z_um = microns.get("z", microns.get("Z", None))
         f = microns.get("F", DEFAULT_FEED_RATE)
 
@@ -118,11 +141,8 @@ class OMMStage(StageController):
         if self.omm is not None:
             x, y, z = self.omm.read_current_position()
             self._current_position.update(x, y, z)
-        return (
-            self._current_position.x * 1000.0,
-            self._current_position.y * 1000.0,
-            self._current_position.z * 1000.0,
-        )
+        x, y = self._from_motor_xy(self._current_position.x * 1000.0, self._current_position.y * 1000.0)
+        return (x, y, self._current_position.z * 1000.0)
 
 
     def _move_to(self, pos: Position, feed_rate: float) -> bool:

@@ -64,8 +64,12 @@ class StageCalibration:
         additional_skew: float = 0.0,
         additional_scale_x: float = 1.0,
         additional_scale_y: float = 1.0,
+        raw_axes: str = "",
     ):
         self.grid_shape = (int(grid_shape[0]), int(grid_shape[1]))
+        # axes of raw_xy (StageController.raw_axes when measured): "" = the controller's motor axes
+        self.raw_axes = str(raw_axes or "")
+        self.converted_from_legacy = False
         assert self.grid_shape[0] >= 1 and self.grid_shape[1] >= 1, 'Calibration grid must be at least 1x1'
         self.points = points
         self.stage_type = stage_type
@@ -154,6 +158,51 @@ class StageCalibration:
         self.additional_scale_y = float(scale_y)
         self._update_effective_matrices()
 
+    def convert_legacy_omm_axes(self, new_raw_axes: str) -> None:
+        """Re-express a calibration measured on the OMM motor axes in camera-aligned axes (OMMStage):
+        x' = -y, y' = -x for raw and corrected positions, the grid transposed so x' still runs along columns,
+        cam_to_stage re-expressed, the extra rotation's sign flipped and the X/Y scales swapped.  Nothing is
+        re-measured: the result describes the same physical stage."""
+        a = np.array([[0.0, -1.0], [-1.0, 0.0]])
+        rows = sorted({p.grid_index[0] for p in self.points})
+        cols = sorted({p.grid_index[1] for p in self.points})
+        moved = [StageCalibrationPoint(p.grid_index, p.marker_id, tuple(a @ np.array(p.raw_xy, float)),
+                                       tuple(a @ np.array(p.corr_xy, float)), p.z_focus) for p in self.points]
+        # new column = old row, ordered so the new raw x increases; new row = old column, new raw y increasing
+        x_of_row = {r: np.mean([m.raw_xy[0] for m, p in zip(moved, self.points) if p.grid_index[0] == r]) for r in rows}
+        y_of_col = {c: np.mean([m.raw_xy[1] for m, p in zip(moved, self.points) if p.grid_index[1] == c]) for c in cols}
+        new_col = {r: i for i, r in enumerate(sorted(rows, key=lambda r: x_of_row[r]))}
+        new_row = {c: i for i, c in enumerate(sorted(cols, key=lambda c: y_of_col[c]))}
+        for m, p in zip(moved, self.points):
+            m.grid_index = (new_row[p.grid_index[1]], new_col[p.grid_index[0]])
+        self.points = sorted(moved, key=lambda p: p.grid_index)
+        self.grid_shape = (self.grid_shape[1], self.grid_shape[0])
+        self._ny, self._nx = self.grid_shape
+        for name in ("_raw_x_grid", "_raw_y_grid", "_corr_x_grid", "_corr_y_grid", "_z_focus_grid"):
+            setattr(self, name, np.zeros((self._ny, self._nx), dtype=np.float64))
+        self._build_grids()
+        if self._base_cam_to_stage_matrix is not None:
+            self._base_cam_to_stage_matrix = a @ self._base_cam_to_stage_matrix
+        self.additional_rotation_deg = -self.additional_rotation_deg
+        self.additional_scale_x, self.additional_scale_y = self.additional_scale_y, self.additional_scale_x
+        if abs(self.additional_skew) > 1e-9:
+            print("[StageCalibration] WARNING: the extra skew was set for the motor axes and has no exact "
+                  "equivalent on the camera-aligned axes; check it (or re-run stage calibration).", flush=True)
+        self._update_effective_matrices()
+        self._chip_z_plane = None  # leveling is per chip: level it again
+        self.raw_axes = new_raw_axes
+        self.converted_from_legacy = True
+        print("[StageCalibration] Converted a calibration measured on the OMM motor axes to camera-aligned axes "
+              "(+x view right, +y view up). Save it to keep the converted file.", flush=True)
+
+    @staticmethod
+    def _corr_y_sign() -> float:
+        """Corrected coordinates from an XY calibration are camera-frame um; the stage calibration measures them
+        with picture-down as +y.  core.coordinate_system.CAMERA_V_TO_STAGE_Y says which way +y runs."""
+        from core import coordinate_system
+
+        return float(coordinate_system.CAMERA_V_TO_STAGE_Y)
+
     def _build_grids(self):
         """Populates grid matrices from calibration points."""
         for pt in self.points:
@@ -235,7 +284,7 @@ class StageCalibration:
                 res = (mat @ np.array([x_grid, y_grid, 1.0], dtype=np.float64))[:2]
             else:
                 res = mat @ np.array([x_grid, y_grid], dtype=np.float64)
-            return (float(res[0]), float(res[1]))
+            return (float(res[0]), float(res[1]) * self._corr_y_sign())
         return (x_grid, y_grid)
 
     def inverse_map_xy(
@@ -253,6 +302,7 @@ class StageCalibration:
             return (float(x_corr), float(y_corr))
 
         if self.cam_to_stage_matrix is not None:
+            y_corr = y_corr * self._corr_y_sign()  # back to the calibration's camera frame (picture down = +y)
             mat = np.array(self.cam_to_stage_matrix, dtype=np.float64)
             if mat.shape == (3, 3):
                 init = (mat @ np.array([x_corr, y_corr, 1.0], dtype=np.float64))[:2]
@@ -403,6 +453,7 @@ class StageCalibration:
             "version": "2.0",
             "timestamp": self.timestamp,
             "stage_type": self.stage_type,
+            "raw_axes": self.raw_axes,
             "enabled": self.enabled,
             "grid_shape": list(self.grid_shape),
             "step_distance": self.step_distance,
@@ -443,8 +494,10 @@ class StageCalibration:
         additional_scale_x = float(data.get("additional_scale_x", data.get("stage_motion_scale_x", 1.0)))
         additional_scale_y = float(data.get("additional_scale_y", data.get("stage_motion_scale_y", 1.0)))
         detected_marker_ids = data.get("detected_marker_ids")
+        raw_axes = data.get("raw_axes", "")
 
         return cls(
+            raw_axes=raw_axes,
             grid_shape=grid_shape,
             points=points,
             stage_type=stage_type,

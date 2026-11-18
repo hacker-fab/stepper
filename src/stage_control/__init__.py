@@ -86,7 +86,8 @@ def get_stage_controller(stage_config: dict, tiling: Optional[bool] = None) -> S
 
         omm_config = stage_config.get("omm") or stage_config.get("oom") or {}
         z_max = omm_config.get("z-max", stage_config.get("z-max", -1))
-        stage = OMMStage(z_max)
+        # camera-aligned axes (+x view right, +y view up the chip); set false only for the bare motor axes
+        stage = OMMStage(z_max, camera_aligned=bool(omm_config.get("camera-aligned-axes", True)))
         port = omm_config.get("port", stage_config.get("port"))
         baud = omm_config.get("baud-rate", stage_config.get("baud-rate", 921600))
         if not port:

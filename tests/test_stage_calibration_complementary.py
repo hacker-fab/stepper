@@ -16,6 +16,13 @@ from tests.test_stage_calibration import generate_etched_ar_tag
 
 class TestStageCalibrationComplementary(unittest.TestCase):
     def setUp(self):
+        # these synthetic scans use the reconstruction's camera frame as the corrected frame (picture down =
+        # +y); an engine created earlier in the run may have set the stepper's picture-up = +y convention
+        from core import coordinate_system
+
+        prev = coordinate_system.CAMERA_V_TO_STAGE_Y
+        coordinate_system.set_stage_y_up(False)
+        self.addCleanup(setattr, coordinate_system, "CAMERA_V_TO_STAGE_Y", prev)
         self.tmp_dir = tempfile.mkdtemp()
         self.primary_dir = os.path.join(self.tmp_dir, "primary_images")
         self.comp_dir = os.path.join(self.tmp_dir, "comp_images")

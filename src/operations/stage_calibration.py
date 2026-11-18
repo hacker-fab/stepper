@@ -453,6 +453,7 @@ class StageCalibrationZFocusOperation(Operation):
             grid_shape=(ny, nx),
             points=self.recorded_points,
             stage_type=type(stage).__name__,
+            raw_axes=getattr(stage, "raw_axes", ""),
             step_distance=step_dist,
             calibration_range=self.calibration_range,
         )

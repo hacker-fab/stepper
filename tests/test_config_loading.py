@@ -83,7 +83,7 @@ class TestConfigLoading(unittest.TestCase):
                 },
             }
             get_stage_controller(cfg_omm)
-            mock_omm.assert_called_once_with(50.0)
+            mock_omm.assert_called_once_with(50.0, camera_aligned=True)
             mock_omm.return_value.connect.assert_called_once_with("COM3", 921600)
 
         # 5. OMM fallback if spelled 'oom'

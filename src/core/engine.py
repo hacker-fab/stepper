@@ -111,6 +111,13 @@ class StepperEngine:
                         self.machine_config.stage_calibration.additional_stage_scale_y,
                     )
                 self.stage.set_calibration(cal)
+                if cal.converted_from_legacy:
+                    # the extra rotation / scale in the machine config were for the motor axes too
+                    sc = self.machine_config.stage_calibration
+                    sc.additional_stage_rotation_deg = cal.additional_rotation_deg
+                    sc.additional_stage_scale_x, sc.additional_stage_scale_y = cal.additional_scale_x, cal.additional_scale_y
+                    print("[StepperEngine] Stage calibration and its extra rotation/scale converted to camera-aligned "
+                          "axes; save the calibration and the machine config to keep them.", flush=True)
                 print(f"[StepperEngine] Loaded stage calibration from {cal_path}", flush=True)
             except Exception as e:
                 print(f"[StepperEngine] Warning: Could not load stage calibration from {cal_path}: {e}", flush=True)

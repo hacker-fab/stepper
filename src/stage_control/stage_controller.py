@@ -18,13 +18,20 @@ class UnsupportedCommand(Exception):
 # This will be an abstract interface for stage positioning.
 class StageController(EngineModule):
 
+    # which axes the raw coordinates of this controller use (see OMMStage); calibrations record it
+    raw_axes: str = ""
+
     def __init__(self):
         super().__init__()
         self._calibration: Optional["StageCalibration"] = None
         self.__true_target_coord: list[float] = [0.0, 0.0, 0.0]
 
     def set_calibration(self, calibration: Optional["StageCalibration"]) -> None:
-        """Sets or clears the stage coordinate calibration."""
+        """Sets or clears the stage coordinate calibration.  A calibration measured on this stage's motor axes,
+        before its coordinates were camera-aligned, is converted to the current axes first."""
+        if calibration is not None and self.raw_axes and not calibration.raw_axes:
+            if calibration.stage_type in ("", type(self).__name__):
+                calibration.convert_legacy_omm_axes(self.raw_axes)
         self._calibration = calibration
 
     def get_calibration(self) -> Optional["StageCalibration"]:

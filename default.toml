@@ -23,6 +23,9 @@ type = "omm"
 [stage.omm]
 port = "COM6"
 baud-rate = 921600
+# Camera-aligned axes (as the old UI): +x pans the view right, +y moves the chip down so the view pans up
+# the chip.  The OMM motors are mounted swapped and reversed; false gives the bare motor axes.
+camera-aligned-axes = true
 
 [stage.grbl]
 port = "COM6"
