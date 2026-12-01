@@ -2,7 +2,7 @@
 
 ``map_area()`` snake-scans a grid of camera frames over the area, registers each frame to its neighbours,
 and checks that "left" and "top" agree (loop closure) on the second tile of every new row.  No GUI code,
-so it is tested headless against the virtual stage (see tiling_selftest.py).
+so it is tested headless against the virtual stage (see tests/test_camera_map.py).
 
 Conventions
 -----------
@@ -22,7 +22,7 @@ from typing import Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 import cv2
 import numpy as np
 
-from .tiling import PlacementMap
+from .placement import PlacementMap
 
 
 def status(msg: str) -> None:
@@ -573,13 +573,10 @@ class MapResult:
 
 
 def snake_order(rows: int, cols: int) -> List[Tile]:
-    """Left to right on even rows, right to left on odd rows (same as the tiling snake)."""
-    out: List[Tile] = []
-    for r in range(rows):
-        cs = range(cols) if r % 2 == 0 else range(cols - 1, -1, -1)
-        out.extend((r, c) for c in cs)
-    return out
+    """Left to right on even rows, right to left on odd rows (lib.tiling.generate_snake_sequence, as (row, col))."""
+    from lib.tiling import generate_snake_sequence
 
+    return [(r, c) for c, r in generate_snake_sequence(cols, rows)]
 
 def resolve_grid(cfg: MapConfig, area_um: Tuple[float, float]) -> MapConfig:
     """Fill in rows/cols: the fewest photos such that no step is bigger than (1 - overlap_min) of a frame
@@ -878,6 +875,16 @@ def map_area(
                             reg.reason = f"{reg.reason}; wide search match not confirmed by the whole overlap ({check.reason})"
                     elif not reg.ok:
                         reg.reason = f"{reg.reason}; {wide.reason}"
+                if not reg.ok and first_on_axis and cfg.ambiguity != "stage_prior":
+                    # before this axis has been measured its direction is only assumed (cfg.sign): a stage or camera
+                    # that runs the other way puts the neighbour on the opposite side.  Try that side once.
+                    h_step = abs(pred[0]) >= abs(pred[1])
+                    flipped = (-pred[0], pred[1]) if h_step else (pred[0], -pred[1])
+                    alt = register_pair(prep[nb], prep[tile], flipped, radius, min_peak=cfg.min_peak + 0.1)
+                    if alt.ok:
+                        alt.reason = f"the stage {'x' if h_step else 'y'} axis runs the other way than assumed"
+                        status(f"{cfg.label}: {alt.reason}; learned from this step")
+                        reg = alt
                 if reg.ok or not cfg.stage_fallback:
                     pm = PairMeasurement(nb, tile, kind, pred, reg.shift, reg.peak, reg.second, reg.ok, reg.reason)
                 else:

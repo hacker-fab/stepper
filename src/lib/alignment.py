@@ -1,6 +1,6 @@
 """Closed-loop alignment for tiling: move, look, measure the error, correct, repeat.
 
-No GUI code, so it runs headless against the virtual chip (see tiling_selftest.py).
+No GUI code, so it runs headless against the virtual chip (see tests/test_camera_map.py).
 
 How it works
 ------------
@@ -48,7 +48,7 @@ from .mapping import (
     register_pair,
     tile_stage_targets,
 )
-from .tiling import PROJ_UM_PER_PX, CrossGeometry
+from .placement import PROJ_UM_PER_PX, CrossGeometry
 
 Point = Tuple[float, float]
 
@@ -574,7 +574,7 @@ def pattern_tiles(
     ``progress(fraction, message)``: fraction of the tiles done (1.0 at the end).
     Returns what ``rig.expose`` returned per tile, the alignment results and the photo count."""
     from .mapping import status
-    from .tiling import cross_patch
+    from .placement import cross_patch
 
     report = progress or (lambda f, m: None)
     n = len(pm.tiles)

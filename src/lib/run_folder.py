@@ -40,7 +40,7 @@ from .mapping import (
     status,
     tile_point_map_px,
 )
-from .tiling import TILE_COLORS, PlacementMap, check_seams, render_placement
+from .placement import TILE_COLORS, PlacementMap, check_seams, render_placement
 
 # test runs are written next to the code (src/map_runs); the folder is git-ignored
 RUNS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "map_runs")
