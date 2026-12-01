@@ -98,29 +98,34 @@ class StepperEngine:
             try:
                 from stage_control.calibration import StageCalibration
                 cal = StageCalibration.load_from_json(cal_path)
-                if abs(self.machine_config.stage_calibration.additional_stage_rotation_deg) > 1e-6:
-                    cal.set_additional_rotation(self.machine_config.stage_calibration.additional_stage_rotation_deg)
-                if abs(self.machine_config.stage_calibration.additional_stage_skew) > 1e-9:
-                    cal.set_additional_skew(self.machine_config.stage_calibration.additional_stage_skew)
-                if (
-                    abs(self.machine_config.stage_calibration.additional_stage_scale_x - 1.0) > 1e-7
-                    or abs(self.machine_config.stage_calibration.additional_stage_scale_y - 1.0) > 1e-7
-                ):
-                    cal.set_additional_scale(
-                        self.machine_config.stage_calibration.additional_stage_scale_x,
-                        self.machine_config.stage_calibration.additional_stage_scale_y,
-                    )
-                self.stage.set_calibration(cal)
-                if cal.converted_from_legacy:
-                    # the extra rotation / scale in the machine config were for the motor axes too
-                    sc = self.machine_config.stage_calibration
-                    sc.additional_stage_rotation_deg = cal.additional_rotation_deg
-                    sc.additional_stage_scale_x, sc.additional_stage_scale_y = cal.additional_scale_x, cal.additional_scale_y
-                    print("[StepperEngine] Stage calibration and its extra rotation/scale converted to camera-aligned "
-                          "axes; save the calibration and the machine config to keep them.", flush=True)
+                sc = self.machine_config.stage_calibration
+                self._apply_calibration_extras(cal, sc)
+                self.stage.set_calibration(cal)  # converts a calibration (and its extras) measured on the motor axes
+                if cal.raw_axes and (cal.converted_from_legacy or sc.additional_axes != cal.raw_axes):
+                    self._store_calibration_extras(cal, sc)
+                    print("[StepperEngine] Stage calibration extras (rotation, skew, scale) are now written for the "
+                          "camera-aligned axes; save the calibration and the machine config to keep them.", flush=True)
                 print(f"[StepperEngine] Loaded stage calibration from {cal_path}", flush=True)
             except Exception as e:
                 print(f"[StepperEngine] Warning: Could not load stage calibration from {cal_path}: {e}", flush=True)
+
+    @staticmethod
+    def _apply_calibration_extras(cal, sc) -> None:
+        """Set the machine config's extra rotation / skew / scales on a stage calibration, re-expressed when the
+        config wrote them for the other OMM axes than the calibration's (additional_axes vs cal.raw_axes)."""
+        cal.set_additional_rotation(sc.additional_stage_rotation_deg)
+        cal.set_additional_skew(sc.additional_stage_skew)
+        cal.set_additional_scale(sc.additional_stage_scale_x, sc.additional_stage_scale_y)
+        if (sc.additional_axes or "") != (cal.raw_axes or ""):
+            cal.swap_extras_axes()
+
+    @staticmethod
+    def _store_calibration_extras(cal, sc) -> None:
+        """Write a calibration's extras back into the machine config, marked with the axes they are for."""
+        sc.additional_stage_rotation_deg = cal.additional_rotation_deg
+        sc.additional_stage_skew = cal.additional_skew
+        sc.additional_stage_scale_x, sc.additional_stage_scale_y = cal.additional_scale_x, cal.additional_scale_y
+        sc.additional_axes = cal.raw_axes
 
     def set_machine_config(self, config: MachineConfig):
         """Sets the active machine config, updates context and calibration, and emits change event."""
@@ -135,12 +140,9 @@ class StepperEngine:
         if self.stage is not None:
             cal = self.stage.get_calibration()
             if cal is not None:
-                cal.set_additional_rotation(config.stage_calibration.additional_stage_rotation_deg)
-                cal.set_additional_skew(config.stage_calibration.additional_stage_skew)
-                cal.set_additional_scale(
-                    config.stage_calibration.additional_stage_scale_x,
-                    config.stage_calibration.additional_stage_scale_y,
-                )
+                self._apply_calibration_extras(cal, config.stage_calibration)
+                if cal.raw_axes and config.stage_calibration.additional_axes != cal.raw_axes:
+                    self._store_calibration_extras(cal, config.stage_calibration)
             else:
                 self._init_stage_calibration()
         else:

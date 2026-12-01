@@ -9,6 +9,9 @@ import os
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 import numpy as np
 
+# OMM motor axes <-> camera-aligned axes (OMMStage): x' = -y, y' = -x; its own inverse
+OMM_AXIS_SWAP = np.array([[0.0, -1.0], [-1.0, 0.0]])
+
 
 @dataclass
 class StageCalibrationPoint:
@@ -161,9 +164,10 @@ class StageCalibration:
     def convert_legacy_omm_axes(self, new_raw_axes: str) -> None:
         """Re-express a calibration measured on the OMM motor axes in camera-aligned axes (OMMStage):
         x' = -y, y' = -x for raw and corrected positions, the grid transposed so x' still runs along columns,
-        cam_to_stage re-expressed, the extra rotation's sign flipped and the X/Y scales swapped.  Nothing is
-        re-measured: the result describes the same physical stage."""
-        a = np.array([[0.0, -1.0], [-1.0, 0.0]])
+        cam_to_stage re-expressed, and the extra rotation, skew and scales re-expressed exactly (the extra matrix is
+        conjugated by the axis swap and split back into rotation, skew and scales).  Nothing is re-measured: the
+        result describes the same physical stage."""
+        a = OMM_AXIS_SWAP
         rows = sorted({p.grid_index[0] for p in self.points})
         cols = sorted({p.grid_index[1] for p in self.points})
         moved = [StageCalibrationPoint(p.grid_index, p.marker_id, tuple(a @ np.array(p.raw_xy, float)),
@@ -183,17 +187,38 @@ class StageCalibration:
         self._build_grids()
         if self._base_cam_to_stage_matrix is not None:
             self._base_cam_to_stage_matrix = a @ self._base_cam_to_stage_matrix
-        self.additional_rotation_deg = -self.additional_rotation_deg
-        self.additional_scale_x, self.additional_scale_y = self.additional_scale_y, self.additional_scale_x
-        if abs(self.additional_skew) > 1e-9:
-            print("[StageCalibration] WARNING: the extra skew was set for the motor axes and has no exact "
-                  "equivalent on the camera-aligned axes; check it (or re-run stage calibration).", flush=True)
+        (self.additional_rotation_deg, self.additional_skew,
+         self.additional_scale_x, self.additional_scale_y) = self._extras_in_swapped_axes(a)
         self._update_effective_matrices()
         self._chip_z_plane = None  # leveling is per chip: level it again
         self.raw_axes = new_raw_axes
         self.converted_from_legacy = True
         print("[StageCalibration] Converted a calibration measured on the OMM motor axes to camera-aligned axes "
               "(+x view right, +y view up). Save it to keep the converted file.", flush=True)
+
+    def _extras_in_swapped_axes(self, a: np.ndarray) -> Tuple[float, float, float, float]:
+        """The extra transform R(rotation) @ K(skew) @ S(scale_x, scale_y) of _update_effective_matrices, re-expressed
+        for raw axes changed by ``a`` (a @ a = identity): a @ M @ a, split back into the same three factors.  The
+        rotation flips sign and the scales swap; a skew (dy/dx) becomes a dx/dy shear, which this split folds back
+        into rotation, skew and scales, so the physical moves stay the same."""
+        rad = np.radians(self.additional_rotation_deg)
+        rot = np.array([[np.cos(rad), -np.sin(rad)], [np.sin(rad), np.cos(rad)]])
+        skew = np.array([[1.0, 0.0], [self.additional_skew, 1.0]])
+        scale = np.diag([self.additional_scale_x, self.additional_scale_y])
+        m = a @ (rot @ skew @ scale) @ a
+        # m = R(t) @ L with L = K @ S = [[sx, 0], [k sx, sy]]: the second column of m is sy (-sin t, cos t)
+        sy = float(np.hypot(m[0, 1], m[1, 1]))
+        t = float(np.arctan2(-m[0, 1], m[1, 1]))
+        lower = np.array([[np.cos(t), np.sin(t)], [-np.sin(t), np.cos(t)]]) @ m
+        sx = float(lower[0, 0])
+        return float(np.degrees(t)), float(lower[1, 0] / sx), sx, sy
+
+    def swap_extras_axes(self) -> None:
+        """Re-express the extra rotation / skew / scales for the other OMM axes (motor <-> camera-aligned), in place:
+        for extras written down for the other axes than this calibration's (MachineConfig additional_axes)."""
+        (self.additional_rotation_deg, self.additional_skew,
+         self.additional_scale_x, self.additional_scale_y) = self._extras_in_swapped_axes(OMM_AXIS_SWAP)
+        self._update_effective_matrices()
 
     @staticmethod
     def _corr_y_sign() -> float:

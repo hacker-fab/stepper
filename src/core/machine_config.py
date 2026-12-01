@@ -129,6 +129,9 @@ class StageCalibrationMachineConfig:
     additional_stage_skew: float = 0.0
     additional_stage_scale_x: float = 1.0
     additional_stage_scale_y: float = 1.0
+    # which stage axes the four extras above are written for: "" = the OMM motor axes (older configs), otherwise
+    # the stage's raw_axes (OMMStage.RAW_AXES_CAMERA); the engine converts them when they don't match
+    additional_axes: str = ""
 
     @classmethod
     def from_dict(cls, d: Optional[Dict[str, Any]]) -> StageCalibrationMachineConfig:
@@ -147,6 +150,7 @@ class StageCalibrationMachineConfig:
             additional_stage_skew=float(skew),
             additional_stage_scale_x=float(scale_x),
             additional_stage_scale_y=float(scale_y),
+            additional_axes=str(d.get("additional_axes", "")),
         )
 
     def get_cam_to_stage_matrix(self) -> Optional[Any]:
@@ -207,6 +211,7 @@ class MachineConfig:
                 "additional_stage_skew": self.stage_calibration.additional_stage_skew,
                 "additional_stage_scale_x": self.stage_calibration.additional_stage_scale_x,
                 "additional_stage_scale_y": self.stage_calibration.additional_stage_scale_y,
+                "additional_axes": self.stage_calibration.additional_axes,
             },
         }
 

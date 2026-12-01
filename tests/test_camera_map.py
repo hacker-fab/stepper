@@ -5,6 +5,7 @@ projector light included) and follows the projector: dark when it is off, the ch
 """
 
 import math
+import types
 import os
 import tempfile
 import threading
@@ -490,7 +491,8 @@ class StageAxesTest(unittest.TestCase):
         # camera um (picture down = +y) -> motor um: the motor axes are swapped and reversed vs the camera
         cam_to_motor = [[0.0, 1.0], [-1.0, 0.0]]
         return StageCalibration((3, 4), pts, stage_type="OMMStage", cam_to_stage_matrix=cam_to_motor,
-                                additional_rotation_deg=0.3, additional_scale_x=1.01, additional_scale_y=0.99)
+                                additional_rotation_deg=0.3, additional_skew=0.031,
+                                additional_scale_x=1.01, additional_scale_y=0.99)
 
     def test_a_motor_axes_calibration_is_converted_when_applied(self):
         old = self.legacy_calibration()
@@ -518,6 +520,41 @@ class StageAxesTest(unittest.TestCase):
         self.assertEqual(again.raw_axes, st.raw_axes)
         st2.set_calibration(again)
         self.assertFalse(again.converted_from_legacy)
+
+    def motor_positions(self, stage, targets):
+        cal = stage.get_calibration()
+        return np.array([stage._to_motor_xy(*cal.inverse_map_xy(*t)) for t in targets])
+
+    def test_config_extras_are_converted_once(self):
+        """The machine config's extra rotation / skew / scale for a motor-axes calibration file: loading converts
+        them with the file, and a config saved afterwards (extras now for the camera axes, file still on the motor
+        axes) must give the same moves, not convert them a second time."""
+        from core.engine import StepperEngine
+        from core.machine_config import MachineConfig
+
+        path = os.path.join(tempfile.mkdtemp(), "cal.json")
+        self.legacy_calibration().save_to_json(path)
+        targets = [(-1000.0, -600.0), (200.0, 300.0), (1300.0, 800.0)]
+
+        # what the motor axes did before any conversion (the extras as set on the motor-axes calibration)
+        motor_stage = self.make_omm()
+        motor_stage.camera_aligned, motor_stage.raw_axes = False, ""
+        motor_stage.set_calibration(self.legacy_calibration())
+        expected = self.motor_positions(motor_stage, targets)
+
+        mc = MachineConfig()
+        mc.stage_calibration.calibration_file_path = path
+        sc = mc.stage_calibration
+        sc.additional_stage_rotation_deg, sc.additional_stage_skew = 0.3, 0.031
+        sc.additional_stage_scale_x, sc.additional_stage_scale_y = 1.01, 0.99
+        for _ in range(2):  # first load converts; the second loads the stored (camera-axes) extras again
+            st = self.make_omm()
+            fake = types.SimpleNamespace(machine_config=mc, stage=st,
+                                         _apply_calibration_extras=StepperEngine._apply_calibration_extras,
+                                         _store_calibration_extras=StepperEngine._store_calibration_extras)
+            StepperEngine._init_stage_calibration(fake)
+            self.assertEqual(sc.additional_axes, st.raw_axes)
+            np.testing.assert_allclose(self.motor_positions(st, targets), expected, atol=1e-3)
 
     def test_corrected_plus_y_moves_the_view_up(self):
         """With an XY calibration the corrected frame is the camera's: corrected +y must still be view up."""
