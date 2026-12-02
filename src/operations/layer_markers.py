@@ -195,6 +195,14 @@ def _save(recorder: Optional[RunRecorder], name: str, img: np.ndarray, f: Option
     save_png(os.path.join(root, name), draw_marker_find(img, f, label) if f is not None else img)
 
 
+def _inside_map(session: CameraMapSession, pos: Point) -> bool:
+    """Whether ``pos`` is inside the mapped area, where a marker can be aligned to the camera map like a tile."""
+    if session.center_um is None or session.mapped_um is None:
+        return False
+    return (abs(pos[0] - session.center_um[0]) <= session.mapped_um[0] / 2.0
+            and abs(pos[1] - session.center_um[1]) <= session.mapped_um[1] / 2.0)
+
+
 def expose_markers(
     rig: EngineRig,
     session: CameraMapSession,
@@ -220,7 +228,9 @@ def expose_markers(
         where = pos
         how = "open loop (no camera map here)"
         mr = session.map_result
-        if mr is not None and mr.ok and mr.mosaic is not None:
+        if mr is not None and mr.ok and mr.mosaic is not None and not _inside_map(session, pos):
+            how = "open loop, outside the camera map (Toby style)"
+        elif mr is not None and mr.ok and mr.mosaic is not None:
             # closed loop, like the tiles: the stage does not always stop where it is sent (backlash)
             al = align_to_target(
                 rig, pos, [FeatureMeasurer(mr)], dataclasses.replace(mr.cfg, t_settle_s=settle_s), autofocus=False,

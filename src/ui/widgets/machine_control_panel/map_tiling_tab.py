@@ -214,14 +214,20 @@ class MapTilingTabWidget(QScrollArea):
         self.lbl_markers = QLabel()
         self.lbl_markers.setWordWrap(True)
         g4.addWidget(self.lbl_markers, 0, 0, 1, 2)
-        self.chk_marker_auto = QCheckBox("Place them beside the approved tiles")
-        self.chk_marker_auto.setChecked(True)
+        self.chk_marker_auto = QCheckBox("Map them too: beside the tiles, aligned to the map (wider map)")
+        self.chk_marker_auto.setChecked(False)
+        self.chk_marker_auto.setToolTip(
+            "Off (Toby style): the markers go far apart at the offsets below and are exposed where the stage is sent, "
+            "so the map stays the tiles' size. On: they sit beside the tiles and are aligned to the map like the "
+            "tiles (a few um better), but the map needs an extra column of photos on each side."
+        )
         self.chk_marker_auto.toggled.connect(self._refresh_markers)
+        self.chk_marker_auto.toggled.connect(self._refresh_map_info)
         g4.addWidget(self.chk_marker_auto, 1, 0, 1, 2)
-        g4.addWidget(QLabel("Else, from the centre (x, y):"), 2, 0)
+        g4.addWidget(QLabel("Far apart, from the centre (x, y):"), 2, 0)
         off = QHBoxLayout()
         self.spin_mk_dx, self.spin_mk_dy = QDoubleSpinBox(), QDoubleSpinBox()
-        for sp, v in ((self.spin_mk_dx, 1500.0), (self.spin_mk_dy, 400.0)):
+        for sp, v in ((self.spin_mk_dx, 3000.0), (self.spin_mk_dy, 1000.0)):
             sp.setRange(0.0, 20000.0)
             sp.setDecimals(0)
             sp.setSingleStep(100.0)
@@ -229,7 +235,8 @@ class MapTilingTabWidget(QScrollArea):
             sp.setSuffix(" µm")
             off.addWidget(sp)
         g4.addLayout(off, 2, 1)
-        note = QLabel("Marker 1 left and up, marker 2 right and down, as the camera shows it.")
+        note = QLabel("Marker 1 left and up, marker 2 right and down, as the camera shows it. Farther apart gives "
+                      "a better rotation for the next layer; keep both on the chip.")
         note.setWordWrap(True)
         g4.addWidget(note, 3, 0, 1, 2)
         self.chk_latent = QCheckBox("Check where each marker landed before developing (latent vision)")
@@ -370,8 +377,9 @@ class MapTilingTabWidget(QScrollArea):
         return cp is not None and (cp.marker1_chip is not None or cp.marker2_chip is not None)
 
     def _map_markers(self) -> bool:
-        """Map wide enough for the layer markers too (they are aligned to the map like the tiles)."""
-        return hasattr(self, "chk_markers") and self.chk_markers.isChecked() and not self._markers_recorded()
+        """Map wide enough for the layer markers too (only when they go beside the tiles, aligned to the map)."""
+        return (hasattr(self, "chk_markers") and hasattr(self, "chk_marker_auto") and self.chk_markers.isChecked()
+                and self.chk_marker_auto.isChecked() and not self._markers_recorded())
 
     def _marker_offsets(self):
         auto = placement_marker_offsets_um(self.session) if self.chk_marker_auto.isChecked() else None
@@ -394,9 +402,9 @@ class MapTilingTabWidget(QScrollArea):
             )
         else:
             self.lbl_markers.setText("No markers yet: they are exposed with this layer's tiles (or with the button below).")
-        auto = self.chk_marker_auto.isChecked() and self.session.placement is not None
-        self.spin_mk_dx.setEnabled(not auto)
-        self.spin_mk_dy.setEnabled(not auto)
+        beside = self.chk_marker_auto.isChecked()
+        self.spin_mk_dx.setEnabled(not beside)
+        self.spin_mk_dy.setEnabled(not beside)
 
     def _on_expose_markers_clicked(self) -> None:
         self.lbl_status.setText("Exposing the layer markers...")

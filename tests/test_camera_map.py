@@ -384,6 +384,18 @@ class ChipHistoryTest(SimRigCase):
         self.assertGreater(gap(tiles[1], tiles[4]), -500.0)  # but they are not all on top of each other
 
 
+class MarkerPlacementTest(unittest.TestCase):
+    def test_only_markers_inside_the_map_are_aligned_to_it(self):
+        from operations.layer_markers import _inside_map
+
+        s = CameraMapSession()
+        s.center_um, s.mapped_um = (100.0, -50.0), (2500.0, 1400.0)
+        self.assertTrue(_inside_map(s, (100.0 + 1200.0, -50.0 - 600.0)))  # beside the tiles, in a widened map
+        self.assertFalse(_inside_map(s, (100.0 - 3000.0, -50.0 - 1000.0)))  # far apart (Toby style): open loop
+        s.mapped_um = None
+        self.assertFalse(_inside_map(s, (100.0, -50.0)))
+
+
 class CalibrationABTest(SimRigCase):
     def test_runs_without_then_with_the_calibration_and_compares(self):
         cal = FakeLeveling()
