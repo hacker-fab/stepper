@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Tuple
@@ -66,6 +67,9 @@ class EngineRig:
         self.pattern_dir: Optional[str] = None
         self.exposure_ms: float = 8000.0
         self.report: Callable[[float, str], None] = lambda f, m: None
+        # tile exposures for the chip's history: recorded at once, or (a list) kept to record later, e.g. while the
+        # stage calibration is off and the positions are not in the chip's (corrected) stage coordinates
+        self.deferred_records: Optional[List[dict]] = None
 
     # ---- state ----
     @property
@@ -260,6 +264,22 @@ class EngineRig:
     ) -> None:
         """Expose one tile here: its pattern (footprint only) in UV at red focus + optics.uv_z_offset."""
         self.expose_frame(tile_pattern(pattern, crop), name)
+        self.record_tile_exposure(pattern.shape[:2], crop, name)
+
+    def record_tile_exposure(self, pattern_hw: Tuple[int, int], crop: Tuple[int, int, int, int], name: str) -> None:
+        """Add the tile just exposed to the chip's exposure history (the stage map shades its lit footprint)."""
+        project = getattr(self.ctx, "project", None)
+        if project is None or self.ctx.projector is None:
+            return
+        pw, ph = (float(v) for v in self.ctx.projector.projector_size())
+        sx, sy = pw / float(pattern_hw[1]), ph / float(pattern_hw[0])  # the pattern is resized to the frame
+        lit = (crop[0] * sx, crop[1] * sy, crop[2] * sx, crop[3] * sy)
+        m = re.fullmatch(r"tile(\d+)", name)
+        rec = dict(pos=self._pos(), crop=lit, tile_index=int(m.group(1)) if m else None, duration_ms=self.exposure_ms)
+        if self.deferred_records is not None:
+            self.deferred_records.append(rec)
+        else:
+            add_tile_record(self.ctx, rec)
 
     def expose_frame(self, img: np.ndarray, name: str, exposure_ms: Optional[float] = None) -> None:
         """Expose a whole projector frame (black = unexposed) here in UV at red focus + optics.uv_z_offset, timed
@@ -300,6 +320,17 @@ class EngineRig:
         if self._aborted():
             raise RuntimeError("aborted during the exposure")
         self.light_red()
+
+
+def add_tile_record(context: ExecutionContext, rec: dict, pos: Optional[Tuple[float, float, float]] = None) -> None:
+    """Record one tile exposure (see EngineRig.record_tile_exposure); ``pos`` replaces the recorded position."""
+    from .layer_markers import _add_exposure_record
+
+    x, y, z = pos if pos is not None else rec["pos"]
+    _add_exposure_record(
+        context, context.project.chip_progress, (x, y), z, rec["duration_ms"], kind="tile", crop=rec["crop"],
+        tile_index=rec["tile_index"],
+    )
 
 
 @dataclass
@@ -344,7 +375,16 @@ def engine_sign(context: Optional[ExecutionContext] = None) -> Tuple[int, int]:
     Only the starting guess: every map measures the real camera-vs-stage matrix (turn, per-axis scale, sign)."""
     mc = context.machine_config if context is not None else None
     y_up = bool(getattr(mc.stage_calibration, "stage_y_up_in_camera", True)) if mc is not None else True
-    return (1, -1) if y_up else (1, 1)
+    sx, sy = (1, -1) if y_up else (1, 1)
+    if mc is not None and context.stage is not None and stage_frame(context) == "raw":
+        # without the stage calibration the raw axes follow the camera as mounted; a flipped picture
+        # (optics.camera_flip_mode, e.g. "vertical" on the stepper) turns them around in the picture
+        flip = str(getattr(mc.optics, "camera_flip_mode", "none") or "none").lower()
+        if flip in ("vertical", "rotate_180"):
+            sy = -sy
+        if flip in ("horizontal", "rotate_180"):
+            sx = -sx
+    return sx, sy
 
 
 def camera_stage_matrix(
@@ -473,12 +513,15 @@ class MapAreaOperation(_CameraMapOperation):
     """Map the area a tile_rows x tile_cols pattern needs, around the current stage position."""
 
     def __init__(
-        self, session: CameraMapSession, tile_rows: int, tile_cols: int, settle_s: float = 0.5, include_markers: bool = False
+        self, session: CameraMapSession, tile_rows: int, tile_cols: int, settle_s: float = 0.5, include_markers: bool = False,
+        label: str = "map", fresh_start: bool = False,
     ):
         super().__init__("Camera Map", session)
         self.tile_rows, self.tile_cols = int(tile_rows), int(tile_cols)
         self.include_markers = bool(include_markers)  # widen the map so the layer markers align to it too
         self.settle_s = float(settle_s)  # after each XY move (chip Z leveling waits 0.5 s; the old UI 2.5 s)
+        self.label = label  # run folder name: run_<time>_<label>
+        self.fresh_start = bool(fresh_start)  # measure camera vs stage now, even if a previous map stored it
 
     def run(self, context: ExecutionContext, report_progress: Callable[[float, str], None]) -> Optional[str]:
         s = self.session
@@ -492,6 +535,8 @@ class MapAreaOperation(_CameraMapOperation):
         cam = rig.cam_size()
         frame = stage_frame(context)
         stage_px, stage_px_source = stored_stage_px(cam, frame), "the last consistent map in these stage coordinates"
+        if self.fresh_start:
+            stage_px = None
         if stage_px is None:
             # nothing measured in these stage coordinates yet (first run, or the stage calibration was switched on or
             # off): measure the directions and scale from two small steps instead of assuming them, so a flipped
@@ -509,7 +554,7 @@ class MapAreaOperation(_CameraMapOperation):
         )
         area = map_area_for(self.tile_rows, self.tile_cols, cfg, self.include_markers)
         rig.projector_calibration()  # at the centre, in focus: where the projector puts its frame
-        recorder = RunRecorder(label="map")
+        recorder = RunRecorder(label=self.label)
         mc = getattr(context, "machine_config", None)
         cal_file = mc.stage_calibration.calibration_file_path if mc is not None else ""
         recorder.log(f"stage coordinates: {frame} ("
@@ -622,6 +667,127 @@ def _finished_piece(s: CameraMapSession, rig: EngineRig, report, should_abort) -
     s.last_lines = s.last_lines + res.report() + [f"saved in {os.path.join(s.recorder.dir, '4_finished_piece')}"]
     print("\n".join(s.last_lines), flush=True)
     return None if res.ok or should_abort() else f"Finished-piece map failed: {res.message}"
+
+
+class CalibrationABTestOperation(_CameraMapOperation):
+    """A/B test of the stage (XY) calibration, one change at a time, on one chip.
+
+    Run A here without the stage calibration, then run B ``offset_um`` away (corrected stage um) with it.  Each
+    run is steps 1-3 of the tab: map, place (the chosen patterns, approved automatically), pattern the tiles with
+    the closed-loop alignment.  Everything else is the same in both: the patterns, the exposure, the camera-vs-stage
+    start (measured fresh from two small steps in each run) and the focus (autofocus on every photo in both, since
+    chip leveling is stored with the stage calibration).  No layer markers.  The two run folders are then compared
+    (lib/run_compare.py) and the table saved in map_runs/ab_<time>/."""
+
+    def __init__(
+        self, session: CameraMapSession, tile_rows: int, tile_cols: int, exposure_ms: float,
+        offset_um: Tuple[float, float] = (4000.0, 0.0), mode: str = "trimmed", settle_s: float = 0.5,
+    ):
+        super().__init__("Calibration A/B Test", session)
+        self.tile_rows, self.tile_cols = int(tile_rows), int(tile_cols)
+        self.exposure_ms, self.offset_um = float(exposure_ms), (float(offset_um[0]), float(offset_um[1]))
+        self.mode, self.settle_s = mode, float(settle_s)
+
+    def _one_run(self, context: ExecutionContext, report: Callable[[float, str], None], label: str) -> Optional[str]:
+        s = self.session
+        sub: _CameraMapOperation = MapAreaOperation(s, self.tile_rows, self.tile_cols, self.settle_s, label=label, fresh_start=True)
+        self._current_sub_op = sub
+        err = sub.run(context, sub_progress(report, 0.0, 0.6))
+        if err or self.is_aborted:
+            return err or "aborted"
+        pm, lines, ok = build_placement(s, self.tile_rows, self.tile_cols, mode=self.mode)
+        if not ok:
+            return "placement check failed:\n" + "\n".join(lines)
+        approve_placement(s, pm)
+        sub = PatternTilesOperation(s, self.exposure_ms, finished_piece=False, settle_s=self.settle_s)
+        self._current_sub_op = sub
+        err = sub.run(context, sub_progress(report, 0.6, 1.0))
+        self._current_sub_op = None
+        return err or ("aborted" if self.is_aborted else None)
+
+    @staticmethod
+    def _reset_focus(rig: "EngineRig") -> None:
+        rig.focus_points, rig._focused_once = [], False  # focus heights are in the other stage coordinates
+
+    def run(self, context: ExecutionContext, report_progress: Callable[[float, str], None]) -> Optional[str]:
+        from lib.run_compare import markdown, read_run, summary_rows, tile_rows
+        from lib.run_folder import RUNS_DIR
+
+        s = self.session
+        if not s.images or len(s.images) != self.tile_rows * self.tile_cols:
+            return f"Choose {self.tile_rows * self.tile_cols} patterns first (step 2)"
+        stage = context.stage
+        cal = stage.get_calibration() if stage is not None else None
+        if cal is None or not getattr(cal, "enabled", True):
+            return "Load the stage (XY) calibration first: run B uses it"
+        quick0, s.quick = s.quick, False  # autofocus on every photo in both runs (leveling needs the calibration)
+        rig = s.rig_for(context, self, report_progress)
+        a_x, a_y, _ = rig._pos()  # corrected stage um
+        dirs: List[str] = []
+        try:
+            # ---- run A: here, without the stage calibration ----
+            report_progress(0.0, "Run A: stage calibration off")
+            stage.set_calibration(None)
+            self._reset_focus(rig)
+            rig.deferred_records = []
+            try:
+                err = self._one_run(context, sub_progress(report_progress, 0.0, 0.48), "ab_A_without_xy_cal")
+                if s.recorder is not None:
+                    dirs.append(s.recorder.dir)
+            finally:
+                raw_records, rig.deferred_records = rig.deferred_records or [], None
+                stage.set_calibration(cal)  # always back on
+                self._reset_focus(rig)
+            # run A's tiles go into the chip's history in its (corrected) stage coordinates
+            to_corr = getattr(cal, "forward_map_xy", None)
+            for rec in raw_records:
+                x, y, z = rec["pos"]
+                cx, cy = to_corr(x, y) if callable(to_corr) else (x, y)
+                add_tile_record(context, rec, (float(cx), float(cy), float(z)))
+            if err:
+                return f"Run A (without the stage calibration): {err}"
+            # ---- run B: offset_um away, with the stage calibration ----
+            b = (a_x + self.offset_um[0], a_y + self.offset_um[1])
+            report_progress(0.5, f"Run B: stage calibration on, moving to ({b[0]:.0f}, {b[1]:.0f}) um")
+            rig.move_to(*b)
+            err = self._one_run(context, sub_progress(report_progress, 0.5, 0.98), "ab_B_with_xy_cal")
+            if s.recorder is not None and len(dirs) == 1:
+                dirs.append(s.recorder.dir)
+            if err:
+                return f"Run B (with the stage calibration): {err}"
+        finally:
+            s.quick = quick0
+        # ---- compare ----
+        runs = [read_run(d) for d in dirs]
+        out = os.path.join(RUNS_DIR, "ab_" + time.strftime("%Y%m%d_%H%M%S"))
+        os.makedirs(out, exist_ok=True)
+        summary = summary_rows(runs)
+        head = [
+            "# Stage calibration A/B test",
+            "",
+            "One change: run A without the stage (XY) calibration, run B with it, on two areas of the same chip "
+            f"{self.offset_um[0]:.0f}, {self.offset_um[1]:.0f} um apart. Same patterns, exposure ({self.exposure_ms:.0f} ms), "
+            "camera-vs-stage start (measured in each run) and focus (autofocus on every photo).",
+            "",
+            f"A: {dirs[0]}",
+            f"B: {dirs[1]}",
+            "",
+        ]
+        text = "\n".join(head + [markdown(summary), "", markdown(tile_rows(runs)), "",
+                                 "Final errors are measured by the camera matching that also corrects the stage; an "
+                                 "independent check needs the developed pattern (or the latent vision check)."])
+        with open(os.path.join(out, "comparison.md"), "w", encoding="utf-8") as f:
+            f.write(text + "\n")
+        import csv
+
+        with open(os.path.join(out, "comparison.csv"), "w", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerows(summary)
+        s.last_lines = ["Calibration A/B test done (A: without the stage calibration, B: with it)"] + [
+            f"  {r[0]}: A {r[1]} | B {r[2]}" for r in summary[1:]
+        ] + [f"comparison saved: {out}"]
+        print("\n".join(s.last_lines), flush=True)
+        report_progress(1.0, "Calibration A/B test done")
+        return None
 
 
 # ---- placement (between the map and the exposure) ----

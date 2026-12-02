@@ -34,6 +34,7 @@ from operations.layer_markers import (
     placement_marker_offsets_um,
 )
 from operations.camera_map import (
+    CalibrationABTestOperation,
     CameraMapSession,
     FinishedPieceOperation,
     MapAreaOperation,
@@ -67,7 +68,8 @@ class MapTilingTabWidget(QScrollArea):
     Layers: the first layer exposes the two alignment markers beside the tiles; after developing, Find Markers
     locates both and updates the chip transform the engine's layer exposure follows."""
 
-    OP_NAMES = ("Camera Map", "Pattern Tiles", "Map Developed Piece", "Expose Layer Markers", "Find Layer Markers")
+    OP_NAMES = ("Camera Map", "Pattern Tiles", "Map Developed Piece", "Expose Layer Markers", "Find Layer Markers",
+                "Calibration A/B Test")
 
     def __init__(self, engine: StepperEngine, bridge: QtEngineBridge, parent: QWidget = None):
         super().__init__(parent)
@@ -254,6 +256,33 @@ class MapTilingTabWidget(QScrollArea):
         self.btn_find_markers.clicked.connect(self._on_find_markers_clicked)
         g4.addWidget(self.btn_find_markers, 8, 0, 1, 2)
         lay.addWidget(box_mk)
+
+        # ---- 5. calibration A/B test ----
+        box_ab = QGroupBox("5. Test: with vs without the stage (XY) calibration")
+        g5 = QGridLayout(box_ab)
+        ab_note = QLabel(
+            "One change on one chip: steps 1-3 here without the stage calibration, then at the offset with it. "
+            "Same patterns and exposure (above), autofocus on every photo in both, no layer markers. "
+            "The two runs are compared and saved in src/map_runs/ab_<time>."
+        )
+        ab_note.setWordWrap(True)
+        g5.addWidget(ab_note, 0, 0, 1, 2)
+        g5.addWidget(QLabel("Second area at (x, y):"), 1, 0)
+        ab_off = QHBoxLayout()
+        self.spin_ab_dx, self.spin_ab_dy = QDoubleSpinBox(), QDoubleSpinBox()
+        for sp, v in ((self.spin_ab_dx, 4000.0), (self.spin_ab_dy, 0.0)):
+            sp.setRange(-20000.0, 20000.0)
+            sp.setDecimals(0)
+            sp.setSingleStep(500.0)
+            sp.setValue(v)
+            sp.setSuffix(" µm")
+            ab_off.addWidget(sp)
+        g5.addLayout(ab_off, 1, 1)
+        self.btn_ab = QPushButton("Run A/B Test")
+        self.btn_ab.setStyleSheet("font-weight: bold; padding: 6px;")
+        self.btn_ab.clicked.connect(self._on_ab_clicked)
+        g5.addWidget(self.btn_ab, 2, 0, 1, 2)
+        lay.addWidget(box_ab)
 
         # ---- report ----
         self.lbl_status = QLabel("Level the chip, move to the middle of the area, then map.")
@@ -462,6 +491,28 @@ class MapTilingTabWidget(QScrollArea):
             )
         )
 
+    def _on_ab_clicked(self) -> None:
+        rows, cols = self.spin_rows.value(), self.spin_cols.value()
+        dx, dy = self.spin_ab_dx.value(), self.spin_ab_dy.value()
+        if (
+            QMessageBox.question(
+                self,
+                "Calibration A/B test",
+                f"Run A here without the stage calibration, then run B {dx:.0f}, {dy:.0f} um away with it.\n\n"
+                f"Each run maps, places and exposes {rows * cols} tiles ({self.spin_exposure.value():.0f} ms each) "
+                "with autofocus on every photo. Both areas need features to map on.",
+            )
+            != QMessageBox.Yes
+        ):
+            return
+        self.lbl_status.setText("Calibration A/B test: run A (without the stage calibration)...")
+        self.bridge.start_operation(
+            CalibrationABTestOperation(
+                self.session, rows, cols, self.spin_exposure.value(), offset_um=(dx, dy),
+                mode=self.combo_mode.currentData(), settle_s=self.spin_settle.value(),
+            )
+        )
+
     def _on_finished_clicked(self) -> None:
         self.lbl_status.setText("Mapping the developed piece...")
         self.bridge.start_operation(FinishedPieceOperation(self.session))
@@ -512,4 +563,10 @@ class MapTilingTabWidget(QScrollArea):
         for w in (self.chk_marker_auto, self.chk_start_here, self.spin_search):
             w.setEnabled(not is_busy)
         self.chk_latent.setEnabled(not is_busy and self.latent.available())
+        stage = getattr(self.engine, "stage", None)
+        cal = stage.get_calibration() if stage is not None else None
+        self.btn_ab.setEnabled(not is_busy and has_patterns and cal is not None and getattr(cal, "enabled", True))
+        self.btn_ab.setToolTip("" if cal is not None else "Load the stage (XY) calibration first: run B uses it")
+        for w in (self.spin_ab_dx, self.spin_ab_dy):
+            w.setEnabled(not is_busy)
         self.btn_abort.setEnabled(is_busy)

@@ -30,6 +30,7 @@ from operations.layer_markers import (
     placement_marker_offsets_um,
 )
 from operations.camera_map import (
+    CalibrationABTestOperation,
     CameraMapSession,
     FinishedPieceOperation,
     MapAreaOperation,
@@ -346,6 +347,78 @@ class CameraMapTest(SimRigCase):
     def test_finished_piece_needs_a_placement(self):
         err = self.engine.operations.run(FinishedPieceOperation(self.session))
         self.assertIn("first", err)
+
+
+class ChipHistoryTest(SimRigCase):
+    """Exposed tiles and layer markers in the chip's exposure history, for the stage map."""
+
+    def test_record_kind_is_saved(self):
+        from core.chip_project import ExposureRecord
+
+        rec = ExposureRecord(coords=(1.0, 2.0, 3.0), kind="tile", tile_index=2)
+        back = ExposureRecord.from_disk(rec.to_disk())
+        self.assertEqual((back.kind, back.tile_index), ("tile", 2))
+        self.assertIsNone(ExposureRecord.from_disk(ExposureRecord(coords=(0.0, 0.0, 0.0)).to_disk()).kind)
+
+    def test_exposed_tiles_are_recorded_with_their_lit_footprints(self):
+        self.stage.set_calibration(FakeLeveling())
+        self.map_2x2()
+        self.session.set_patterns([os.path.join(SAMPLE_DIR, f) for f in SAMPLE_SET])
+        pm, lines, ok = build_placement(self.session, 2, 2)
+        self.assertTrue(ok, "\n".join(lines))
+        approve_placement(self.session, pm)
+        self.run_op(PatternTilesOperation(self.session, exposure_ms=20))
+        tiles = {r.tile_index: r for r in self.engine.project.chip_progress.exposure_history if r.kind == "tile"}
+        self.assertEqual(sorted(tiles), [1, 2, 3, 4])
+
+        def box(r):
+            xs, ys = [p[0] for p in r.footprint_chip_corners], [p[1] for p in r.footprint_chip_corners]
+            return min(xs), min(ys), max(xs), max(ys)
+
+        def gap(a, b):  # how far apart two footprints are (<= 0: they touch or overlap)
+            a, b = box(a), box(b)
+            return max(b[0] - a[2], a[0] - b[2], b[1] - a[3], a[1] - b[3])
+
+        for a, b in ((1, 2), (3, 4), (1, 3), (2, 4)):  # neighbours: left|right, top|bottom
+            self.assertLessEqual(gap(tiles[a], tiles[b]), 1.0, f"tiles {a} and {b} do not meet")
+        self.assertGreater(gap(tiles[1], tiles[4]), -500.0)  # but they are not all on top of each other
+
+
+class CalibrationABTest(SimRigCase):
+    def test_runs_without_then_with_the_calibration_and_compares(self):
+        cal = FakeLeveling()
+        self.stage.set_calibration(cal)
+        self.stage.move_absolute({"x": -1300.0, "y": -700.0})
+        self.session.set_patterns([os.path.join(SAMPLE_DIR, f) for f in SAMPLE_SET])
+        self.run_op(CalibrationABTestOperation(self.session, 2, 2, exposure_ms=20, offset_um=(2600.0, 1400.0), settle_s=0.0))
+        self.assertIs(self.stage.get_calibration(), cal)  # back on afterwards
+        self.assertTrue(self.session.quick)
+        runs = sorted(d for d in os.listdir(self.tmp.name) if d.startswith("run_"))
+        self.assertEqual([r.split("_", 3)[-1] for r in runs], ["ab_A_without_xy_cal", "ab_B_with_xy_cal"])
+        with open(os.path.join(self.tmp.name, runs[0], "run_log.txt"), encoding="utf-8") as f:
+            log_a = f.read()
+        self.assertIn("stage coordinates: raw (no stage calibration)", log_a)
+        self.assertIn("focus: autofocus on every photo", log_a)
+        with open(os.path.join(self.tmp.name, runs[1], "run_log.txt"), encoding="utf-8") as f:
+            self.assertIn("stage coordinates: corrected", f.read())
+        ab = [d for d in os.listdir(self.tmp.name) if d.startswith("ab_")]
+        self.assertEqual(len(ab), 1)
+        with open(os.path.join(self.tmp.name, ab[0], "comparison.md"), encoding="utf-8") as f:
+            table = f.read()
+        self.assertIn("First-photo error", table)
+        self.assertIn("no stage calibration", table)
+        tiles = [r for r in self.engine.project.chip_progress.exposure_history if r.kind == "tile"]
+        self.assertEqual(len(tiles), 8)
+        self.assertGreater(min(r.coords[0] for r in tiles[4:]), max(r.coords[0] for r in tiles[:4]))  # two areas
+
+    def test_flipped_picture_without_calibration_turns_the_starting_guess(self):
+        from operations.camera_map import ExecutionContext, engine_sign  # noqa: F401
+
+        self.engine.machine_config.optics.camera_flip_mode = "vertical"
+        ctx = self.engine.operations.context
+        self.assertEqual(engine_sign(ctx), (1, 1))  # no calibration: raw axes, picture flipped
+        self.stage.set_calibration(FakeLeveling())
+        self.assertEqual(engine_sign(ctx), (1, -1))  # calibrated: corrected +y is the view up
 
 
 class LayerMarkerTest(SimRigCase):

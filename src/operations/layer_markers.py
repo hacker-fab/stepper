@@ -252,7 +252,7 @@ def expose_markers(
                 else:
                     how += f"; latent vision did not find it ({f.reason})"
         msg = cp.locate_marker(idx, record)
-        _add_exposure_record(context, cp, stage, rig._pos()[2], exposure_ms)
+        _add_exposure_record(context, cp, stage, rig._pos()[2], exposure_ms, kind="marker")
         lines.append(f"marker {idx}: recorded at ({record[0]:.2f}, {record[1]:.2f}) um, {how}")
         status(msg)
     context.project.invalidate_all_tile_caches()
@@ -262,25 +262,37 @@ def expose_markers(
     return lines
 
 
-def _add_exposure_record(context: ExecutionContext, cp, stage: Point, z: float, duration_ms: float) -> None:
+def _add_exposure_record(
+    context: ExecutionContext, cp, stage: Point, z: float, duration_ms: float, kind: Optional[str] = None,
+    crop: Optional[Tuple[float, float, float, float]] = None, tile_index: Optional[int] = None,
+) -> None:
+    """Add an exposure to the chip's history (the stage map draws it).  ``crop``: the part of the projector frame
+    that was lit (projector px, x0, y0, x1, y1); the footprint is that part, else the whole frame."""
     from core.chip_project import ExposureRecord
-    from core.coordinate_system import compute_projector_footprint_in_chip_space
+    from core.coordinate_system import apply_homography_2d, build_projector_to_chip_matrix
 
     mc = context.machine_config
     try:
-        footprint = compute_projector_footprint_in_chip_space(
+        proj_size = tuple(context.projector.projector_size())
+        m = build_projector_to_chip_matrix(
             stage_xy_corr=stage,
-            projector_size=tuple(context.projector.projector_size()),
+            projector_size=proj_size,
             camera_size=context.project.camera_size,
             projector_pixel_size=float(mc.optics.projector_pixel_size) if mc else 1.0,
             camera_pixel_size=float(mc.stage_calibration.camera_pixel_size) if mc else 1.0,
             proj_to_cam_matrix=mc.optics.proj_to_cam_matrix if mc else None,
             corr_to_chip_matrix=cp.get_corr_to_chip_matrix(),
         )
+        x0, y0, x1, y1 = crop if crop is not None else (0.0, 0.0, float(proj_size[0]), float(proj_size[1]))
+        corners = apply_homography_2d(np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], float), m)
+        footprint = [(float(c[0]), float(c[1])) for c in corners]
     except Exception:  # noqa: BLE001 (the record is for the history view only)
         footprint = None
     cp.add_exposure_record(
-        ExposureRecord(coords=(stage[0], stage[1], float(z)), time=datetime.now(), duration=float(duration_ms), footprint_chip_corners=footprint)
+        ExposureRecord(
+            coords=(stage[0], stage[1], float(z)), time=datetime.now(), duration=float(duration_ms),
+            tile_index=tile_index, footprint_chip_corners=footprint, kind=kind,
+        )
     )
 
 

@@ -168,6 +168,22 @@ class StageMapCanvas(QFrame):
             tile_h = max(3.0, (fov_h / span_y) * box_h)
 
             for exp in chip_project.exposure_history:
+                kind = getattr(exp, "kind", None)
+                if kind == "marker":
+                    # a layer marker: a small open square where it was exposed (M1 / M2 below mark where it is),
+                    # so it is not mistaken for a patterned tile
+                    corr_x, corr_y = cp.chip_to_corr((float(exp.coords[0]), float(exp.coords[1])))
+                    sx, sy = self._to_screen(corr_x, corr_y, t)
+                    painter.setPen(QPen(QColor("#10b981"), 1.5, Qt.DashLine))
+                    painter.setBrush(Qt.NoBrush)
+                    painter.drawRect(QRectF(sx - 6, sy - 6, 12, 12))
+                    painter.setPen(QPen(QColor("#f59e0b"), 1))
+                    painter.setBrush(QBrush(QColor(245, 158, 11, 80)))
+                    continue
+                if kind == "tile":
+                    # a patterned tile: its lit footprint shaded; neighbours overlap where their exposures overlap
+                    painter.setPen(QPen(QColor("#f59e0b"), 1.5))
+                    painter.setBrush(QBrush(QColor(245, 158, 11, 70)))
                 if exp.footprint_chip_corners and len(exp.footprint_chip_corners) >= 3:
                     poly_pts = []
                     for cpt in exp.footprint_chip_corners:
@@ -175,10 +191,20 @@ class StageMapCanvas(QFrame):
                         sx, sy = self._to_screen(corr_x, corr_y, t)
                         poly_pts.append(QPointF(sx, sy))
                     painter.drawPolygon(QPolygonF(poly_pts))
+                    centre = QPointF(sum(p.x() for p in poly_pts) / len(poly_pts), sum(p.y() for p in poly_pts) / len(poly_pts))
                 else:
                     corr_x, corr_y = cp.chip_to_corr((float(exp.coords[0]), float(exp.coords[1])))
                     sx, sy = self._to_screen(corr_x, corr_y, t)
                     painter.drawRect(QRectF(sx - tile_w / 2, sy - tile_h / 2, tile_w, tile_h))
+                    centre = QPointF(sx, sy)
+                if kind == "tile" and exp.tile_index is not None:
+                    font = painter.font()
+                    font.setPointSize(8)
+                    painter.setFont(font)
+                    painter.setPen(QPen(QColor("#fcd34d")))
+                    painter.drawText(centre, f"T{exp.tile_index}")
+                    painter.setPen(QPen(QColor("#f59e0b"), 1))
+                    painter.setBrush(QBrush(QColor(245, 158, 11, 80)))
 
             # Draw exposed pattern origins and pattern boundaries (Cyan #06b6d4)
             from core.coordinate_system import apply_homography_2d

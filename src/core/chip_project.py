@@ -24,6 +24,8 @@ class ExposureRecord:
     layer_index: Optional[int] = None
     tile_index: Optional[int] = None
     footprint_chip_corners: Optional[List[Tuple[float, float]]] = None
+    # what was exposed, for the stage map: "tile" (its exposed footprint), "marker" (a layer marker) or None
+    kind: Optional[str] = None
 
     def to_disk(self) -> dict:
         d = {
@@ -36,6 +38,8 @@ class ExposureRecord:
         }
         if self.footprint_chip_corners is not None:
             d["footprint_chip_corners"] = [[float(pt[0]), float(pt[1])] for pt in self.footprint_chip_corners]
+        if self.kind is not None:
+            d["kind"] = str(self.kind)
         return d
 
     @classmethod
@@ -65,6 +69,7 @@ class ExposureRecord:
             layer_index=int(d["layer_index"]) if d.get("layer_index") is not None else None,
             tile_index=int(d["tile_index"]) if d.get("tile_index") is not None else None,
             footprint_chip_corners=fp,
+            kind=str(d["kind"]) if d.get("kind") is not None else None,
         )
 
 
