@@ -1,0 +1,23 @@
+[autofocus]
+[[autofocus.stages]]
+grid_n = 2
+sweep_range = 250.0
+threshold = 0.5
+
+[optics]
+uv_z_offset = -42.0
+settle_delay = 0.3
+camera_flip_mode = "vertical"
+projector_pixel_size = 0.3999409769663079
+proj_to_cam_matrix = [ [ -0.6701210563937603, 0.012075324644781352, 1769.1596234178207,], [ -0.006493412233281154, -0.6714955939287425, 1092.1098819274218,], [ -1.5255856060651279e-6, 1.4451240453645406e-6, 1.0,],]
+
+[exposure]
+default_exposure_time_ms = 8000.0
+
+[stage_calibration]
+calibration_file_path = "stage_calibration_reconstructed_2.json"
+camera_pixel_size = 0.595
+additional_stage_rotation_deg = 0.05
+additional_stage_skew = 0.031
+additional_stage_scale_x = 0.98
+additional_stage_scale_y = 0.98

@@ -43,3 +43,9 @@ src/map_runs/
 
 # tile pattern samples for the Map + Tiling tab
 !assets/tiling_samples/*.png
+
+# machine settings that run_stepper.bat copies into place (the GUI saves over the copies)
+/stage_calibration*.json
+/compare_runs.csv
+!/machines/**/*.toml
+/checkpoints/latent_vision/*.pth
