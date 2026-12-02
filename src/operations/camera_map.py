@@ -491,10 +491,18 @@ class MapAreaOperation(_CameraMapOperation):
         rig.autofocus()
         cam = rig.cam_size()
         frame = stage_frame(context)
+        stage_px, stage_px_source = stored_stage_px(cam, frame), "the last consistent map in these stage coordinates"
+        if stage_px is None:
+            # nothing measured in these stage coordinates yet (first run, or the stage calibration was switched on or
+            # off): measure the directions and scale from two small steps instead of assuming them, so a flipped
+            # camera picture or swapped axes cannot send the first steps of the map the wrong way
+            report_progress(0.03, "Measuring camera vs stage from two small steps...")
+            stage_px = measure_stage_px_quick(rig)
+            stage_px_source = "measured now from two small steps" if stage_px is not None else "nominal (could not measure)"
         cfg = MapConfig(
             um_per_px=camera_um_per_px(context),
             cam_size=cam,
-            stage_px=stored_stage_px(cam, frame),
+            stage_px=stage_px,
             t_settle_s=self.settle_s,
             autofocus=not (rig.quick and rig.leveled),
             sign=engine_sign(context),
@@ -502,6 +510,12 @@ class MapAreaOperation(_CameraMapOperation):
         area = map_area_for(self.tile_rows, self.tile_cols, cfg, self.include_markers)
         rig.projector_calibration()  # at the centre, in focus: where the projector puts its frame
         recorder = RunRecorder(label="map")
+        mc = getattr(context, "machine_config", None)
+        cal_file = mc.stage_calibration.calibration_file_path if mc is not None else ""
+        recorder.log(f"stage coordinates: {frame} ("
+                     + (f"stage calibration on: {cal_file})" if frame == "corrected" else "no stage calibration)"))
+        recorder.log(f"starting camera vs stage: {stage_px_source}")
+        recorder.log(f"focus: {'chip leveled, no autofocus' if (rig.quick and rig.leveled) else 'autofocus on every photo'}")
         s.recorder, s.center_um, s.map_result, s.placement, s.finished = recorder, center, None, None, None
         s.mapped_um = area
         rig.pattern_dir = os.path.join(recorder.dir, "3_align")
