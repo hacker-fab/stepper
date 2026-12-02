@@ -5,6 +5,7 @@ projector light included) and follows the projector: dark when it is off, the ch
 """
 
 import math
+import sys
 import types
 import os
 import tempfile
@@ -260,6 +261,21 @@ class CameraMapTest(SimRigCase):
         # the photos are the lit middle of the frame
         self.assertEqual(mr.cfg.cam_size, (round(CAM_W * CAMERA_LIT_FRACTION), round(CAM_H * CAMERA_LIT_FRACTION)))
 
+    def test_map_measures_the_axes_when_the_picture_is_flipped(self):
+        """No camera-vs-stage stored yet and the camera picture flipped vertically (as on the stepper in Toby's GUI,
+        where stage +y then moves the picture the other way than the config says): the map measures the directions
+        first instead of assuming them, so every overlap still matches."""
+        self.stage.set_calibration(FakeLeveling())
+        self.camera.set_flip_mode("vertical")
+        self.engine.machine_config.optics.camera_flip_mode = "vertical"
+        mr = self.map_2x2()
+        self.assertFalse([p for p in mr.pairs if p.estimated], mr.message)
+        self.assertGreater(mr.stage_px[3], 0)  # stage +y now moves the picture down: measured, not assumed
+        with open(os.path.join(self.session.recorder.dir, "run_log.txt"), encoding="utf-8") as f:
+            log = f.read()
+        self.assertIn("starting camera vs stage: measured now from two small steps", log)
+        self.assertIn("stage coordinates: corrected", log)
+
     def test_unleveled_chip_focuses_fully_once_then_fine(self):
         calls = []
 
@@ -273,6 +289,26 @@ class CameraMapTest(SimRigCase):
         self.assertEqual(calls[0], 2)  # coarse 2x2 + fine 4x4 once, at the centre
         self.assertTrue(all(n == 1 for n in calls[1:]), calls)  # fine stage only at each photo
         self.assertEqual(len(calls), 1 + 9)
+
+    def test_compare_runs_reads_this_tabs_run_folder(self):
+        """tools/compare_runs.py (A/B tests between runs) must read what this tab writes."""
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
+        import compare_runs
+
+        self.stage.set_calibration(FakeLeveling())
+        self.map_2x2()
+        self.session.set_patterns([os.path.join(SAMPLE_DIR, f) for f in SAMPLE_SET])
+        pm, lines, ok = build_placement(self.session, 2, 2)
+        self.assertTrue(ok, "\n".join(lines))
+        approve_placement(self.session, pm)
+        self.run_op(PatternTilesOperation(self.session, exposure_ms=20))
+        run = compare_runs.read_run(self.session.recorder.dir)
+        self.assertIn("corrected", run.mode)
+        self.assertEqual(run.map_photos, 9)
+        self.assertEqual(len(run.tiles), 4)
+        self.assertTrue(all(t.errors and t.aligned for t in run.tiles))
+        table = compare_runs.markdown(compare_runs.summary_rows([run]))
+        self.assertIn("First-photo error", table)
 
     def test_pattern_tiles_exposes_every_tile_in_uv_at_the_offset(self):
         self.stage.set_calibration(FakeLeveling())
