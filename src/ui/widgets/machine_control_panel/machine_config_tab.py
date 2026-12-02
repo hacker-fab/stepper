@@ -409,20 +409,11 @@ class MachineConfigTabWidget(QScrollArea):
             return
 
         try:
-            from stage_control.calibration import StageCalibration
-            cal = StageCalibration.load_from_json(path)
-            rot_deg = self.spin_stage_rotation.value()
-            if abs(rot_deg) > 1e-6:
-                cal.set_additional_rotation(rot_deg)
-            skew = self.spin_stage_skew.value()
-            if abs(skew) > 1e-9:
-                cal.set_additional_skew(skew)
-            scale_x = self.spin_stage_scale_x.value()
-            scale_y = self.spin_stage_scale_y.value()
-            if abs(scale_x - 1.0) > 1e-7 or abs(scale_y - 1.0) > 1e-7:
-                cal.set_additional_scale(scale_x, scale_y)
-            if self.engine.stage is not None:
-                self.engine.stage.set_calibration(cal)
+            # through the engine, like at start-up: the extras are re-expressed for the calibration's axes and a
+            # calibration measured on the OMM motor axes is converted once (with its extras)
+            self._on_ui_changed()
+            self.engine._init_stage_calibration()
+            self.sync_from_config(self.engine.machine_config)
             self._refresh_calibration_status()
         except Exception as e:
             self.lbl_cal_status.setText(f"Error loading calibration: {e}")
